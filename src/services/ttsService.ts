@@ -310,9 +310,12 @@ async function synthesizeWithSidecar(
     console.info(
       `[TTS] sidecar synthesised ${text.length} chars in ${payload.elapsed_seconds ?? '?'}s`,
     );
-    // The sidecar echoes the voice it used. A sidecar older than the gender
-    // support ignores the field entirely, so fall back to what was asked for.
-    const served: VoiceGender = payload.gender === 'MALE' ? 'MALE' : payload.gender === 'FEMALE' ? 'FEMALE' : gender;
+    // The sidecar echoes the voice it used. When it says nothing, assume FEMALE
+    // rather than the requested gender: a sidecar older than the gender support
+    // ignores the field and always renders speaker 15. Assuming the request
+    // would label female audio as male, and then cache that label.
+    const reported = typeof payload.gender === 'string' ? payload.gender.trim().toUpperCase() : '';
+    const served: VoiceGender = reported === 'MALE' ? 'MALE' : 'FEMALE';
     return {
       audio: payload.audio_base64,
       mime: payload.mime_type ?? 'audio/wav',
