@@ -46,6 +46,11 @@ interface IntentRule {
   /** Groups of synonymous keywords; any single group match counts as one hit. */
   keywordGroups: ReadonlyArray<ReadonlyArray<string>>;
   weight: number;
+  /**
+   * If the transcript contains any of these, the rule is skipped. Used where a
+   * generic word ("রিপোর্ট") belongs to another intent's subject ("আবহাওয়ার").
+   */
+  skipWhenPresent?: ReadonlyArray<string>;
 }
 
 const INTENT_RULES: ReadonlyArray<IntentRule> = [
@@ -93,6 +98,9 @@ const INTENT_RULES: ReadonlyArray<IntentRule> = [
     // Bare "তথ্য" (information) and "আগের" (previous) are ordinary words in a
     // question, so "ধান চাষের তথ্য দিন" opened history instead of being
     // answered. Only an explicit request for past results navigates.
+    // "আবহাওয়ার রিপোর্ট দেখাও" is a weather request that happens to contain a
+    // report phrase. A weather word means the subject is weather, not past scans.
+    skipWhenPresent: ['আবহাওয়া', 'বৃষ্টি', 'তাপমাত্রা', 'রোদ', 'মেঘ', 'বাতাস'],
     keywordGroups: [
       ['ইতিহাস', 'হিস্ট্রি'],
       ['আগের ফলাফল', 'পূর্বের ফলাফল', 'আগের রিপোর্ট', 'আগের রেকর্ড'],
@@ -128,6 +136,7 @@ function matchIntent(normalizedText: string): IntentMatch | null {
   let best: IntentMatch | null = null;
 
   for (const rule of INTENT_RULES) {
+    if (rule.skipWhenPresent?.some((word) => lower.includes(word))) continue;
     let hitCount = 0;
     for (const group of rule.keywordGroups) {
       if (group.some((kw) => lower.includes(kw))) hitCount++;
