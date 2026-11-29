@@ -82,7 +82,11 @@ describe('voice gender preference', () => {
   });
 
   it('rejects an unknown voice on the speech endpoint before synthesising', async () => {
-    const { access } = await registerFarmer();
+    const { access, userId } = await registerFarmer();
+    // A new registration is pending, and /api/ai refuses a pending account
+    // before it ever reaches the handler. Approve it so the request gets as far
+    // as the validation this test is about.
+    await prisma.user.update({ where: { id: userId }, data: { status: 'ACTIVE' } });
 
     const speech = await request(app)
       .post('/api/ai/tts')
