@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
+import multer from 'multer';
 import { AppError } from '../lib/errors';
 
 export const notFoundHandler = (_req: Request, res: Response): void => {
@@ -27,8 +28,20 @@ export const errorHandler = (
     return;
   }
 
-  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-    res.status(409).json({
+  // Multer rejects oversized or unexpected uploads before the handler runs, so
+  // the controller's own 413 never fires. Map it here or the client sees a 500.
+  if (err instanceof multer.MulterError) {
+    const tooLarge = err.code === 'LIMIT_FILE_SIZE';
+    res.status(tooLarge ? 413 : 400).json({
+      success: false,
+      code: tooLarge ? 'audio_too_large' : 'upload_error',
+      message: tooLarge ? 'Audio file is too large' : err.message,
+      message_bn: tooLarge ? 'অডিও ফাইলটি খুব বড়।' : 'ফাইলটি আপলোড করা যায়নি।',
+    });
+    return;
+  }
+
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {    res.status(409).json({
       success: false,
       code: 'conflict',
       message: 'That record already exists',

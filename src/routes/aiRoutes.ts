@@ -9,6 +9,7 @@ import {
 } from '../controllers/aiController';
 import { authenticateToken, requireActiveAccount, requireRole } from '../middleware/authMiddleware';
 import { aiLimiter } from '../middleware/rateLimit';
+import { AppError } from '../lib/errors';
 
 const router = Router();
 
@@ -25,7 +26,8 @@ const audioUpload = multer({
     if (allowed.test(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error(`Unsupported file type: ${file.mimetype}`));
+      // An AppError reaches the shared handler as a clean 415 instead of a 500.
+      cb(new AppError(415, 'unsupported_media_type', `Unsupported file type: ${file.mimetype}`));
     }
   },
 });

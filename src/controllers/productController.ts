@@ -191,15 +191,30 @@ function parseDiagnosisMeta(raw: string): DiagnosisTreatmentMeta {
 /** Extracts searchable generic ingredient tokens, stripping parenthetical brand aliases. */
 function ingredientSearchTerms(ingredients: string[]): string[] {
   const terms: string[] = [];
+
+  // "Trifloxystrobin + Tebuconazole" is two products' worth of label text, and
+  // "Sulphur 80%" never appears verbatim in a product name. Split on the joiners
+  // and drop the concentration before matching.
+  const splitTerms = (value: string): string[] =>
+    value
+      .split(/[+,/]/)
+      .map((part) =>
+        part
+          .replace(/\d+(?:\.\d+)?\s*%/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase(),
+      )
+      .filter((part) => part.length >= 3);
+
   for (const item of ingredients) {
     const cleaned = item.trim();
     if (!cleaned) continue;
     const base = cleaned.replace(/\([^)]*\)/g, '').trim();
-    if (base.length >= 3) terms.push(base.toLowerCase());
+    terms.push(...splitTerms(base));
     const parenMatches = cleaned.match(/\(([^)]+)\)/g) ?? [];
     for (const group of parenMatches) {
-      const inner = group.slice(1, -1).trim();
-      if (inner.length >= 3) terms.push(inner.toLowerCase());
+      terms.push(...splitTerms(group.slice(1, -1)));
     }
   }
   return [...new Set(terms)];
@@ -234,25 +249,45 @@ export const getMatchedProducts = async (req: AuthRequest, res: Response): Promi
   const canMatchByIngredient = meta.is_grounded_rag === true && !meta.is_healthy && activeIngredients.length > 0;
   const searchTerms = canMatchByIngredient ? ingredientSearchTerms(activeIngredients) : [];
 
-  const candidates = await prisma.product.findMany({
-    where: { stockLevel: { gt: 0 }, category: { in: ['Pesticide', 'Fungicide', 'Fertilizer'] } },
+  const baseWhere = {
+    stockLevel: { gt: 0 },
+    category: { in: ['Pesticide', 'Fungicide', 'Fertilizer'] },
+  };
+
+  // Ingredient matches are searched across the whole eligible catalogue. Limiting
+  // first and matching afterwards dropped the only matching product whenever 30
+  // higher-rated unrelated items existed.
+  const ingredientMatches = searchTerms.length
+    ? await prisma.product.findMany({
+        where: {
+          ...baseWhere,
+          OR: searchTerms.flatMap((term) => [
+            { name: { contains: term, mode: 'insensitive' as const } },
+            { description: { contains: term, mode: 'insensitive' as const } },
+          ]),
+        },
+        include: vendorInclude,
+        orderBy: { rating: 'desc' },
+        take: 30,
+      })
+    : [];
+
+  const fallbackCandidates = await prisma.product.findMany({
+    where: ingredientMatches.length
+      ? { ...baseWhere, id: { notIn: ingredientMatches.map((product) => product.id) } }
+      : baseWhere,
     include: vendorInclude,
     orderBy: { rating: 'desc' },
     take: 30,
   });
 
-  const matched: Array<{ product: (typeof candidates)[number]; ingredient: string }> = [];
-  const fallback: Array<(typeof candidates)[number]> = [];
-
-  for (const product of candidates) {
-    const haystack = `${product.name} ${product.description ?? ''}`.toLowerCase();
-    const hit = searchTerms.find((term) => haystack.includes(term));
-    if (hit) {
-      matched.push({ product, ingredient: hit });
-    } else {
-      fallback.push(product);
-    }
-  }
+  const matched: Array<{ product: (typeof fallbackCandidates)[number]; ingredient: string }> =
+    ingredientMatches.map((product) => {
+      const haystack = `${product.name} ${product.description ?? ''}`.toLowerCase();
+      const hit = searchTerms.find((term) => haystack.includes(term)) ?? searchTerms[0];
+      return { product, ingredient: hit };
+    });
+  const fallback: Array<(typeof fallbackCandidates)[number]> = fallbackCandidates;
 
   const selected = [
     ...matched.map((entry) => ({

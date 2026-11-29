@@ -71,9 +71,14 @@ describe('RAG retrieval – searchKnowledge', () => {
       threshold: THRESHOLD,
       limit: 5,
     });
-    matches.forEach((m: { similarity: number | null }) =>
-      expect(m.similarity).toBeGreaterThanOrEqual(THRESHOLD),
-    );
+    matches.forEach((m) => {
+      // Exact-id fallback rows carry no vector score; they are still valid hits.
+      if (m.similarity === null) {
+        expect(m.metadata?.disease_id).toBe('RICE_BLAST');
+        return;
+      }
+      expect(m.similarity).toBeGreaterThanOrEqual(THRESHOLD);
+    });
   });
 
   test('sources and active_ingredients are present on RICE_BLAST chunks', async () => {

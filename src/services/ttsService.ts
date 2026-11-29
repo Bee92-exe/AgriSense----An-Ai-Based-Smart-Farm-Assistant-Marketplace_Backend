@@ -105,25 +105,44 @@ function writeDiskCache(hash: string, entry: CacheEntry): void {
 }
 
 /** Evicts oldest files when the disk cache exceeds DISK_CACHE_MAX_FILES .mp3s. */
+let evictionInFlight = false;
+
 function evictDiskCacheIfNeeded(): void {
-  try {
-    const files = fs
-      .readdirSync(DISK_CACHE_DIR)
-      .filter((f) => f.endsWith('.mp3'))
-      .map((f) => {
-        const full = path.join(DISK_CACHE_DIR, f);
-        return { name: f, mtime: fs.statSync(full).mtimeMs };
-      });
-    if (files.length <= DISK_CACHE_MAX_FILES) return;
-    files.sort((a, b) => a.mtime - b.mtime);
-    const toDelete = files.slice(0, files.length - DISK_CACHE_MAX_FILES);
-    for (const { name } of toDelete) {
-      const base = name.replace(/\.mp3$/, '');
-      try { fs.unlinkSync(path.join(DISK_CACHE_DIR, `${base}.mp3`)); } catch { /* ok */ }
-      try { fs.unlinkSync(path.join(DISK_CACHE_DIR, `${base}.json`)); } catch { /* ok */ }
-    }
-  } catch {
-    /* non-fatal */
+  // The scan is one stat per cached file. Running it inline blocked the event
+  // loop for every synthesis, so it is fire-and-forget and single-flight.
+  if (evictionInFlight) return;
+  evictionInFlight = true;
+  void evictDiskCache()
+    .catch(() => {
+      /* non-fatal */
+    })
+    .finally(() => {
+      evictionInFlight = false;
+    });
+}
+
+async function evictDiskCache(): Promise<void> {
+  const names = (await fs.promises.readdir(DISK_CACHE_DIR)).filter((f) => f.endsWith('.mp3'));
+  if (names.length <= DISK_CACHE_MAX_FILES) return;
+
+  const stats = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const s = await fs.promises.stat(path.join(DISK_CACHE_DIR, name));
+        return { name, mtime: s.mtimeMs };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  const files = stats.filter((entry): entry is { name: string; mtime: number } => entry !== null);
+  if (files.length <= DISK_CACHE_MAX_FILES) return;
+
+  files.sort((a, b) => a.mtime - b.mtime);
+  for (const { name } of files.slice(0, files.length - DISK_CACHE_MAX_FILES)) {
+    const base = name.replace(/\.mp3$/, '');
+    await fs.promises.unlink(path.join(DISK_CACHE_DIR, `${base}.mp3`)).catch(() => {});
+    await fs.promises.unlink(path.join(DISK_CACHE_DIR, `${base}.json`)).catch(() => {});
   }
 }
 

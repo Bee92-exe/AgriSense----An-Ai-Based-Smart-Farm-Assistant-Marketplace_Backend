@@ -172,10 +172,14 @@ function extractRegulatoryWarnings(entity: KnowledgeEntity | undefined): string[
   const seen = new Set<string>();
   for (const measure of entity.measures) {
     const flags = (measure.flags ?? '').trim();
-    if (
+    if (!flags) continue;
+    const isMarker =
       flags.toUpperCase().includes('REGULATORY_CHECK') ||
-      flags.toLowerCase().includes('check_current_registration')
-    ) {
+      flags.toLowerCase().includes('check_current_registration');
+    // Some corpus rows spell the same warning out as prose, e.g. "Verify current
+    // registration and crop-label instructions." Those were silently dropped.
+    const isProse = /registration/i.test(flags) || (/verify/i.test(flags) && /label/i.test(flags));
+    if (isMarker || isProse) {
       seen.add(flags);
     }
   }
@@ -438,12 +442,21 @@ Return ONLY raw JSON:
 
   // The protocol itself is authoritative, so its own sentences are a safe
   // answer when the synthesis model is unavailable. Nothing is invented.
-  const steps = synthesized?.steps ?? stepsFromCorpus(entity);
+  const corpusSteps = stepsFromCorpus(entity);
   const corpusStepsEn = stepsFromCorpusEn(entity);
+  const synthesizedSteps = synthesized?.steps;
+  const synthesizedEn = synthesized?.stepsEn ?? [];
+
+  const steps = synthesizedSteps ?? corpusSteps;
+  // English is only paired with the steps it actually translates. Falling back to
+  // the corpus list when synthesis returned Bengali only paired unrelated
+  // sentences by index, so a spraying step could read as a cultural one.
   const stepsEn =
-    synthesized && synthesized.stepsEn.length > 0
-      ? synthesized.stepsEn
-      : corpusStepsEn;
+    synthesizedSteps === undefined
+      ? corpusStepsEn
+      : synthesizedEn.length === synthesizedSteps.length
+        ? synthesizedEn
+        : [];
   const sources = extractSources(bestMatch, entity);
   const activeIngredients = extractActiveIngredients(entity);
   const regulatoryWarnings = extractRegulatoryWarnings(entity);

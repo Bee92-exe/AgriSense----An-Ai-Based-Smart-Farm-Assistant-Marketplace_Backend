@@ -1,5 +1,6 @@
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
+import { VISION_MODEL } from './rag/gemini';
 
 /**
  * Server-side audio-to-text transcription via Gemini multimodal API.
@@ -15,7 +16,10 @@ import { AppError } from '../lib/errors';
  * Limit: 25 MB per file (Gemini inline audio cap), enforced at the route level.
  */
 
-const GEMINI_STT_MODEL = 'gemini-2.0-flash';
+// Reuse the multimodal model the rest of the app already talks to. The previous
+// constant pointed at gemini-2.0-flash, which Google retired, so every
+// transcription request ended in the upstream-error path.
+const GEMINI_STT_MODEL = VISION_MODEL;
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 /** MIME types that Gemini's audio understanding accepts inline. */
@@ -125,7 +129,7 @@ export async function transcribeAudio(
     ],
     generationConfig: {
       temperature: 0,
-      maxOutputTokens: 512,
+      maxOutputTokens: 2048,
     },
   };
 
@@ -151,11 +155,26 @@ export async function transcribeAudio(
   const payload = (await response.json()) as {
     candidates?: Array<{
       content?: { parts?: Array<{ text?: string }> };
+      finishReason?: string;
     }>;
   };
 
+  const candidate = payload.candidates?.[0];
+
+  // A truncated candidate still carries text. Returning it as success would hand
+  // the farmer half a sentence and route it as a complete command.
+  if (candidate?.finishReason === 'MAX_TOKENS') {
+    throw new AppError(
+      502,
+      'stt_incomplete',
+      'Audio transcription was truncated',
+      undefined,
+      'অডিওর কথা সম্পূর্ণ শনাক্ত করা যায়নি। আবার চেষ্টা করুন।',
+    );
+  }
+
   const transcript =
-    payload.candidates?.[0]?.content?.parts
+    candidate?.content?.parts
       ?.map((p) => p.text ?? '')
       .join('')
       .trim() ?? '';

@@ -77,12 +77,13 @@ const INTENT_RULES: ReadonlyArray<IntentRule> = [
     intent: 'navigate',
     destination: 'diagnosis',
     weight: 2,     // higher weight: scan intent is clearer than weather
+    // Only an explicit request to scan navigates. Topical words like "পাতা",
+    // "গাছ" and "রোগ" were in this list, so a question such as
+    // "ধানের পাতা হলুদ হচ্ছে কেন" was routed to the scanner instead of answered.
     keywordGroups: [
-      ['স্ক্যান', 'স্ক্যানিং'],
+      ['স্ক্যান', 'স্ক্যানিং', 'রোগ নির্ণয়'],
       ['ছবি', 'ফটো', 'ফোটো'],
       ['ক্যামেরা', 'ক্যাম'],
-      ['রোগ', 'রোগ নির্ণয়', 'পাতা', 'গাছ'],
-      ['পোকা', 'কীটপতঙ্গ'],
     ],
   },
   {
