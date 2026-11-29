@@ -3,7 +3,7 @@
 # Windows; the upstream pins (protobuf 4.x, gast 0.7, librosa 0.7.1) break on it:
 # TensorFlow 1.14 cannot load protobuf 4 or gast 0.7, and librosa 0.7.1 imports
 # numba.decorators, which current numba no longer ships.
-tensorflow==1.14.0
+tensorflow==2.12.1
 numpy==1.18.0
 scipy==1.4.1
 librosa==0.8.1
