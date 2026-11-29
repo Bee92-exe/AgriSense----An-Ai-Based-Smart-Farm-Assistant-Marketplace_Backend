@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# The job only reads the repository. Without this block the token inherits the
+# repository default, which can be read/write for a workflow that never writes.
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
