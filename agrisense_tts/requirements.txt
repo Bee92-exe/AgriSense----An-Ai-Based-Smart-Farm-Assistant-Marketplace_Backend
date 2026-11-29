@@ -4,7 +4,7 @@
 # TensorFlow 1.14 cannot load protobuf 4 or gast 0.7, and librosa 0.7.1 imports
 # numba.decorators, which current numba no longer ships.
 tensorflow==1.14.0
-numpy==1.18.0
+numpy==1.22.0
 scipy==1.4.1
 librosa==0.8.1
 numba==0.56.4
