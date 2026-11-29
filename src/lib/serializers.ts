@@ -14,6 +14,10 @@ export const publicUserSelect = {
   role: true,
   status: true,
   location: true,
+  /// The app renders the voice selector from this, so it has to survive every
+  /// auth response — otherwise the toggle would show "female" after each login
+  /// until the profile screen happened to be opened.
+  voiceGender: true,
   createdAt: true,
   farmerProfile: {
     select: { landSize: true, cropPreferences: true, farmLocation: true },
@@ -79,6 +83,10 @@ export function toPublicUser(user: PublicUserRecord) {
     language: 'bn',
     high_contrast: false,
     voice_mode: false,
+    /// Lower-case on the wire like role and status, even though the column is an
+    /// upper-case enum: the app switches on 'female' / 'male' and should not
+    /// have to know which spelling the database happens to use.
+    voice_gender: user.voiceGender.toLowerCase(),
     ...(user.role === 'VENDOR' && user.vendorProfile
       ? {
           vendor: {

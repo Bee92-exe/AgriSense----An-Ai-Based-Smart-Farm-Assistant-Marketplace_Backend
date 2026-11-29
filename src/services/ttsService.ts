@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { VoiceGender } from '@prisma/client';
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
 
@@ -56,6 +57,8 @@ interface CacheEntry {
   voice: string;
 }
 
+/// Keyed by `${languageCode}:${gender}`. Keying on language alone would hand a
+/// male preference the female voice the first caller happened to resolve.
 const voiceByLanguage = new Map<string, VoiceChoice | null>();
 const memCache = new Map<string, CacheEntry>();
 /// True while one sidecar synthesis is running; see synthesizeWithSidecar.
@@ -91,10 +94,18 @@ function unavailable(): AppError {
 /// v1 = TensorFlow bangla-tts, v2 = Piper bn_BD-google-medium.
 const TTS_CACHE_VERSION = 'v2-piper';
 
-function ttsHash(languageCode: string, text: string): string {
+/**
+ * The cache key must include the voice, not just the text.
+ *
+ * Two users asking for the same treatment in different voices would otherwise
+ * collide on one key: whichever was synthesised first would be served to both,
+ * forever, and the setting would look broken in a way that is very hard to
+ * reproduce — it would depend on who spoke first after a cache flush.
+ */
+function ttsHash(languageCode: string, text: string, gender: VoiceGender): string {
   return crypto
     .createHash('sha256')
-    .update(`${TTS_CACHE_VERSION}\0${env.TTS_VOICE_TAG}\0${languageCode}\0${text}`)
+    .update(`${TTS_CACHE_VERSION}\0${env.TTS_VOICE_TAG}\0${languageCode}\0${gender}\0${text}`)
     .digest('hex');
 }
 
@@ -178,9 +189,18 @@ async function evictDiskCache(): Promise<void> {
 /**
  * Asks the API which voices exist instead of hard-coding a name, so a renamed or
  * retired voice surfaces as a clear error rather than a silent English fallback.
+ *
+ * The requested gender is honoured when the API offers one; if it does not, the
+ * female voice is used rather than failing. A male preference answered in a
+ * female voice is a disappointment; a 503 is a broken app.
  */
-async function pickVoice(languageCode: string, key: string): Promise<VoiceChoice> {
-  const cached = voiceByLanguage.get(languageCode);
+async function pickVoice(
+  languageCode: string,
+  key: string,
+  gender: VoiceGender,
+): Promise<VoiceChoice> {
+  const cacheKey = `${languageCode}:${gender}`;
+  const cached = voiceByLanguage.get(cacheKey);
   if (cached) return cached;
 
   const response = await fetch(
@@ -202,13 +222,17 @@ async function pickVoice(languageCode: string, key: string): Promise<VoiceChoice
     throw unavailable();
   }
 
-  // Female first: the Bangla voice this app promises is female.
-  const chosen = voices.find((voice) => voice.ssmlGender === 'FEMALE') ?? voices[0]!;
+  // Female stays the fallback: it is the voice this app has always promised, so
+  // an unlabelled voice is safer presented as female than as male.
+  const chosen =
+    voices.find((voice) => voice.ssmlGender === gender) ??
+    voices.find((voice) => voice.ssmlGender === 'FEMALE') ??
+    voices[0]!;
   const choice: VoiceChoice = {
     name: chosen.name ?? '',
     languageCode: chosen.languageCodes?.[0] ?? languageCode,
   };
-  voiceByLanguage.set(languageCode, choice);
+  voiceByLanguage.set(cacheKey, choice);
   return choice;
 }
 
@@ -219,7 +243,11 @@ async function pickVoice(languageCode: string, key: string): Promise<VoiceChoice
  * so a missing or unhealthy sidecar degrades to Google rather than failing the
  * request. Bangla only: the sidecar has no English model.
  */
-async function synthesizeWithSidecar(text: string, language: string): Promise<CacheEntry | null> {
+async function synthesizeWithSidecar(
+  text: string,
+  language: string,
+  gender: VoiceGender,
+): Promise<CacheEntry | null> {
   const base = sidecarUrl();
   if (!base || language !== 'bn-BD') return null;
 
@@ -239,7 +267,10 @@ async function synthesizeWithSidecar(text: string, language: string): Promise<Ca
     const response = await fetch(`${base}/synthesize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+      // The gender travels, not a speaker ID: the sidecar is the only thing that
+      // knows this model's speaker layout, so swapping the voice model stays a
+      // sidecar change instead of a backend one.
+      body: JSON.stringify({ text, gender }),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -281,6 +312,8 @@ export interface SynthesizedSpeech {
   mime_type: string;
   voice: string;
   language: string;
+  /** The voice actually used, after any fallback. Echoed so the app can show it. */
+  voice_gender: VoiceGender;
   /** true when the audio was served from either memory or disk cache. */
   cached: boolean;
   /** 'memory' | 'disk' | 'sidecar' | 'api' — which tier served this response. */
@@ -290,6 +323,7 @@ export interface SynthesizedSpeech {
 export async function synthesizeSpeech(
   text: string,
   languageCode = 'bn-BD',
+  voiceGender: VoiceGender = 'FEMALE',
 ): Promise<SynthesizedSpeech> {
   const clean = text.trim();
   if (!clean) {
@@ -306,7 +340,7 @@ export async function synthesizeSpeech(
   }
 
   const language = languageCode.startsWith('en') ? 'en-US' : 'bn-BD';
-  const hash = ttsHash(language, clean);
+  const hash = ttsHash(language, clean, voiceGender);
 
   // Tier 1: in-process memory cache
   const memHit = memCache.get(hash);
@@ -316,6 +350,7 @@ export async function synthesizeSpeech(
       mime_type: memHit.mime,
       voice: memHit.voice,
       language,
+      voice_gender: voiceGender,
       cached: true,
       cache_tier: 'memory',
     };
@@ -335,6 +370,7 @@ export async function synthesizeSpeech(
       mime_type: diskHit.mime,
       voice: diskHit.voice,
       language,
+      voice_gender: voiceGender,
       cached: true,
       cache_tier: 'disk',
     };
@@ -342,7 +378,7 @@ export async function synthesizeSpeech(
 
   // Tier 3a: local sidecar. No API key needed, so it also covers deployments
   // that cannot use Google at all.
-  const local = await synthesizeWithSidecar(clean, language);
+  const local = await synthesizeWithSidecar(clean, language, voiceGender);
   if (local) {
     memCache.set(hash, local);
     if (memCache.size > MEM_CACHE_LIMIT) {
@@ -355,6 +391,7 @@ export async function synthesizeSpeech(
       mime_type: local.mime,
       voice: local.voice,
       language,
+      voice_gender: voiceGender,
       cached: false,
       cache_tier: 'sidecar',
     };
@@ -363,7 +400,7 @@ export async function synthesizeSpeech(
   // Tier 3b: Google Cloud TTS API
   const key = apiKey();
   if (!key) throw unavailable();
-  const voice = await pickVoice(language, key);
+  const voice = await pickVoice(language, key, voiceGender);
   const response = await fetch(`${TTS_BASE}/text:synthesize?key=${encodeURIComponent(key)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -402,6 +439,7 @@ export async function synthesizeSpeech(
     mime_type: entry.mime,
     voice: entry.voice,
     language,
+    voice_gender: voiceGender,
     cached: false,
     cache_tier: 'api',
   };

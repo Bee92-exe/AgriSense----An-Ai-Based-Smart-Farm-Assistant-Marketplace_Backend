@@ -34,6 +34,18 @@ enum UserStatus {
   REMOVED
 }
 
+/// Which voice the app speaks answers in.
+///
+/// The Bangla voice is multi-speaker (16), so this is a real choice rather than
+/// a cosmetic one. Two values, not sixteen: exposing raw speaker IDs would tie
+/// the client to a specific ONNX model, and changing the model would silently
+/// re-cast every user. The backend owns the speaker mapping; the app only ever
+/// says "female" or "male".
+enum VoiceGender {
+  FEMALE
+  MALE
+}
+
 /// Exactly the four categories the app already renders (`NewsCategory` in
 /// enums.dart). A fifth value here would not fail loudly — the client falls back
 /// to "disease" — so the wire contract deliberately stays at four.
@@ -76,6 +88,10 @@ model User {
   status              UserStatus @default(ACTIVE)
   location            String?    @db.VarChar(120)
   avatarUrl           String?    @db.Text
+  /// Female by default: the voice this app has always promised, and the one
+  /// every existing row would have been hearing anyway. A default of MALE would
+  /// silently change the voice of every current user on deploy.
+  voiceGender         VoiceGender @default(FEMALE)
   tokenVersion        Int        @default(0)
   failedLoginAttempts Int        @default(0)
   lockedUntil         DateTime?
