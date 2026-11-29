@@ -9,7 +9,7 @@ scipy==1.4.1
 librosa==0.8.1
 numba==0.56.4
 llvmlite==0.39.1
-protobuf==3.19.6
+protobuf==5.29.6
 gast==0.2.2
 # Imported by the model package itself: graph.py pulls tqdm for its progress bar,
 # data_load.py pulls requests and wget for the weight downloader. Any version
