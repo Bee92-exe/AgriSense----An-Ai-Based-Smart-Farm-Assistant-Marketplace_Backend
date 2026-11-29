@@ -15,5 +15,5 @@ gast==0.2.2
 # data_load.py pulls requests and wget for the weight downloader. Any version
 # that still supports 3.7 works; these are the last ones that do.
 tqdm==4.66.4
-requests==2.31.0
+requests==2.33.0
 wget==3.2
