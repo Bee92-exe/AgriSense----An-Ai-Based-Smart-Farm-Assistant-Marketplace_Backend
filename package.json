@@ -20,13 +20,13 @@
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
     "@node-rs/argon2": "^2.2.2",
-    "@prisma/client": "^6.0.0",
-    "axios": "^1.20.0",
+    "@prisma/client": "^6.19.3",
+    "axios": "^1.21.1",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
-    "express": "^5.2.1",
-    "express-rate-limit": "^8.7.3",
-    "firebase-admin": "^13.8.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "firebase-admin": "^13.10.0",
     "form-data": "^4.0.6",
     "helmet": "^8.3.0",
     "jimp": "^2.2.1",
@@ -37,17 +37,17 @@
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
-    "@types/form-data": "^2.2.1",
+    "@types/form-data": "^2.5.2",
     "@types/jsonwebtoken": "^9.0.10",
-    "@types/multer": "^2.1.0",
-    "@types/node": "^25.6.0",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^25.9.12",
     "@types/supertest": "^7.2.1",
     "nodemon": "^3.1.14",
-    "prisma": "^6.0.0",
-    "supertest": "^7.3.1",
+    "prisma": "^6.19.3",
+    "supertest": "^7.3.2",
     "ts-node": "^10.9.2",
-    "typescript": "^6.0.2",
-    "vitest": "^5.1.0"
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"
