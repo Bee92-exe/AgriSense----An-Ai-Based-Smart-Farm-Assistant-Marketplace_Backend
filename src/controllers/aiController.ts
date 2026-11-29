@@ -90,11 +90,13 @@ const INTENT_RULES: ReadonlyArray<IntentRule> = [
     intent: 'navigate',
     destination: 'history',
     weight: 1,
+    // Bare "তথ্য" (information) and "আগের" (previous) are ordinary words in a
+    // question, so "ধান চাষের তথ্য দিন" opened history instead of being
+    // answered. Only an explicit request for past results navigates.
     keywordGroups: [
       ['ইতিহাস', 'হিস্ট্রি'],
-      ['আগের', 'পূর্বের'],
-      ['রিপোর্ট', 'রেকর্ড', 'তথ্য'],
-      ['ফলাফল', 'ডায়াগনসিস'],
+      ['আগের ফলাফল', 'পূর্বের ফলাফল', 'আগের রিপোর্ট', 'আগের রেকর্ড'],
+      ['ফলাফল দেখাও', 'রিপোর্ট দেখাও', 'ডায়াগনসিস'],
     ],
   },
   {
