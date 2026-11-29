@@ -152,6 +152,76 @@ export async function resolveCropScanImage(imageRef: string | null | undefined):
 }
 
 /**
+ * Safely deletes a temporary upload file if it still exists on disk.
+ */
+export function cleanupTempFile(filePath: string | null | undefined): boolean {
+  if (!filePath) return false;
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      return true;
+    }
+  } catch {
+    // Best-effort temp cleanup should never mask a diagnosis response.
+  }
+  return false;
+}
+
+const DEFAULT_MAX_UPLOAD_AGE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_LOCAL_UPLOADS = 200;
+
+/**
+ * Rotates development fallback files in `uploads/` so failed/stale scans never
+ * accumulate unboundedly on local disk.
+ */
+export function rotateLocalUploads(options: {
+  uploadsDir?: string;
+  maxAgeMs?: number;
+  maxFiles?: number;
+  nowMs?: number;
+} = {}): number {
+  const dir = options.uploadsDir ?? path.resolve(__dirname, '../../uploads');
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_UPLOAD_AGE_MS;
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_LOCAL_UPLOADS;
+  const nowMs = options.nowMs ?? Date.now();
+
+  if (!fs.existsSync(dir)) return 0;
+
+  let removed = 0;
+  try {
+    const entries = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const fullPath = path.join(dir, entry.name);
+        const stat = fs.statSync(fullPath);
+        return { fullPath, mtimeMs: stat.mtimeMs };
+      })
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    const survivors: typeof entries = [];
+    for (const item of entries) {
+      if (nowMs - item.mtimeMs > maxAgeMs) {
+        if (cleanupTempFile(item.fullPath)) removed += 1;
+      } else {
+        survivors.push(item);
+      }
+    }
+
+    if (survivors.length > maxFiles) {
+      const excess = survivors.length - maxFiles;
+      for (let i = 0; i < excess; i += 1) {
+        if (cleanupTempFile(survivors[i]?.fullPath)) removed += 1;
+      }
+    }
+  } catch {
+    // Best-effort rotation; never fail the request if a file is concurrently removed.
+  }
+
+  return removed;
+}
+
+/**
  * Local stand-in used when the bucket rejects an upload. Development keeps the
  * file so the app can still show it; production stores no reference rather than
  * claiming an object that is not there.
@@ -159,8 +229,10 @@ export async function resolveCropScanImage(imageRef: string | null | undefined):
 export function fallbackUpload(filePath: string): UploadResult {
   const basename = path.basename(filePath);
   if (env.NODE_ENV === 'production') {
+    cleanupTempFile(filePath);
     return { url: null, storagePath: '', isRemote: false, filename: basename };
   }
+  rotateLocalUploads({ uploadsDir: path.dirname(filePath) });
   return {
     url: `${publicApiBase()}/uploads/${basename}`,
     storagePath: `local:${basename}`,

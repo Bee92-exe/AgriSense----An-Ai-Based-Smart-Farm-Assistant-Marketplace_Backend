@@ -3,8 +3,10 @@ import fs from 'fs';
 import prisma from '../config/db';
 import { AppError } from '../lib/errors';
 import type { AuthRequest } from '../middleware/authMiddleware';
+import { prepareVisionImage } from '../services/imageService';
 import { diagnoseLeafWithRAG } from '../services/ragService';
 import {
+  cleanupTempFile,
   fallbackUpload,
   resolveCropScanImage,
   sniffImageMime,
@@ -14,6 +16,7 @@ import {
 
 interface TreatmentPayload {
   steps?: string[];
+  steps_en?: string[];
   organic?: string[];
   chemical?: string[];
   precautions?: string[];
@@ -21,6 +24,10 @@ interface TreatmentPayload {
   is_healthy?: boolean;
   pipeline_status?: string;
   matched_protocol_id?: string;
+  disease_id?: string | null;
+  sources?: string[];
+  active_ingredients?: string[];
+  regulatory_warnings?: string[];
   crop_en?: string;
   crop_bn?: string;
   ai_disease_name?: string;
@@ -46,7 +53,7 @@ function confidenceRatio(raw: number): number {
 }
 
 /** The wire shape is intentionally the same for scan, history and detail. */
-async function toWireDiagnosis(diagnosis: {
+export async function toWireDiagnosis(diagnosis: {
   id: string;
   clientUuid: string | null;
   imageUrl: string;
@@ -67,12 +74,17 @@ async function toWireDiagnosis(diagnosis: {
     diagnosis.status === 'COMPLETED' &&
     ratio >= 0.70 &&
     (healthy || parsed.is_grounded_rag === true);
+  const sources = Array.isArray(parsed.sources)
+    ? parsed.sources.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const stepSource = sources.length > 0 ? sources.join('; ') : 'DAE/BRRI/BAMIS';
+  const stepsEn = Array.isArray(parsed.steps_en) ? parsed.steps_en : [];
   const steps = Array.isArray(parsed.steps)
     ? parsed.steps.map((text, index) => ({
         order: index + 1,
         text_bn: text,
-        text_en: '',
-        source: 'DAE/BRRI/BAMIS',
+        text_en: typeof stepsEn[index] === 'string' ? stepsEn[index] : '',
+        source: stepSource,
       }))
     : [];
 
@@ -86,9 +98,10 @@ async function toWireDiagnosis(diagnosis: {
     image_url: await resolveCropScanImage(diagnosis.imageUrl),
     created_at: diagnosis.timestamp.toISOString(),
     crop: parsed.crop_en ? parsed.crop_en.toLowerCase() : null,
+    disease_id: final ? parsed.disease_id || null : null,
     disease: final
       ? {
-          id: parsed.matched_protocol_id || diagnosis.id,
+          id: parsed.disease_id || parsed.matched_protocol_id || diagnosis.id,
           name_bn: parsed.ai_disease_name || diagnosis.aiDetectedDisease,
           name_en: parsed.ai_disease_name_en || '',
           is_healthy: healthy,
@@ -98,6 +111,9 @@ async function toWireDiagnosis(diagnosis: {
     organic_treatment: final ? parsed.organic ?? [] : null,
     chemical_treatment: final ? parsed.chemical ?? [] : null,
     precautions: final ? parsed.precautions ?? [] : null,
+    sources: final ? sources : [],
+    active_ingredients: final ? parsed.active_ingredients ?? [] : [],
+    regulatory_warnings: final ? parsed.regulatory_warnings ?? [] : [],
     is_grounded_rag: parsed.is_grounded_rag ?? false,
     review_reason: final
       ? null
@@ -116,112 +132,130 @@ export const scanLeaf = async (req: AuthRequest, res: Response): Promise<void> =
     throw new AppError(400, 'validation_error', 'No image uploaded', undefined, 'কোনো ছবি আপলোড করা হয়নি।');
   }
 
-  const rawClientUuid = (req.body.client_uuid as string) || (req.body.clientUuid as string) || '';
-  const clientUuid = rawClientUuid.trim() || null;
-  if (clientUuid && !UUID_PATTERN.test(clientUuid)) {
-    throw new AppError(
-      400,
-      'validation_error',
-      'client_uuid must be a UUID',
-      [{ field: 'client_uuid', message: 'client_uuid must be a UUID', message_bn: 'ছবির আইডি সঠিক নয়।' }],
-      'ছবির আইডি সঠিক নয়।',
-    );
-  }
+  let keepLocalTempFile = false;
 
-  // A retry of the same photo must return the original result, not duplicate it.
-  if (clientUuid) {
-    const existing = await prisma.diagnosis.findUnique({ where: { clientUuid } });
-    if (existing) {
-      if (existing.userId !== user.id) {
-        throw new AppError(409, 'conflict', 'This photo id belongs to another account', undefined, 'এই ছবির আইডি অন্য অ্যাকাউন্টের।');
-      }
-      res.status(200).json({ success: true, data: await toWireDiagnosis(existing) });
-      return;
-    }
-  }
-
-  // Storage is not on the critical path: a bucket outage must still return the
-  // diagnosis the farmer is waiting for. Losing the photo is recoverable;
-  // losing the answer is not.
-  let uploadResult: UploadResult;
   try {
-    uploadResult = await uploadCropScanImage(file.path, file.originalname, file.mimetype);
-  } catch (storageError) {
-    console.error(
-      '[Diagnosis] Image storage failed, continuing without a stored photo:',
-      storageError instanceof Error ? storageError.message : storageError,
-    );
-    uploadResult = fallbackUpload(file.path);
-  }
+    const rawClientUuid = (req.body.client_uuid as string) || (req.body.clientUuid as string) || '';
+    const clientUuid = rawClientUuid.trim() || null;
+    if (clientUuid && !UUID_PATTERN.test(clientUuid)) {
+      throw new AppError(
+        400,
+        'validation_error',
+        'client_uuid must be a UUID',
+        [{ field: 'client_uuid', message: 'client_uuid must be a UUID', message_bn: 'ছবির আইডি সঠিক নয়।' }],
+        'ছবির আইডি সঠিক নয়।',
+      );
+    }
 
-  const fileBuffer = fs.readFileSync(file.path);
-  // The multipart part usually arrives as octet-stream; both the model and the
-  // bucket need the real type, so it is read from the bytes once, here.
-  const detectedMime = sniffImageMime(fileBuffer, file.originalname, file.mimetype);
-  const hintCrop = typeof req.body.crop === 'string' ? req.body.crop : undefined;
-  const ragResult = await diagnoseLeafWithRAG(fileBuffer, detectedMime, hintCrop);
+    // A retry of the same photo must return the original result, not duplicate it.
+    if (clientUuid) {
+      const existing = await prisma.diagnosis.findUnique({ where: { clientUuid } });
+      if (existing) {
+        if (existing.userId !== user.id) {
+          throw new AppError(409, 'conflict', 'This photo id belongs to another account', undefined, 'এই ছবির আইডি অন্য অ্যাকাউন্টের।');
+        }
+        res.status(200).json({ success: true, data: await toWireDiagnosis(existing) });
+        return;
+      }
+    }
 
-  const ratio = confidenceRatio(ragResult.confidence);
-  const healthy = ragResult.is_healthy === true;
-  const rejected = ragResult.status === 'NOT_A_PLANT';
-  const isFinal =
-    !rejected &&
-    ratio >= 0.70 &&
-    (healthy || ragResult.is_grounded_rag === true);
+    const fileBuffer = fs.readFileSync(file.path);
+    // The multipart part usually arrives as octet-stream; both the model and the
+    // bucket need the real type, so it is read from the bytes once, here.
+    const detectedMime = sniffImageMime(fileBuffer, file.originalname, file.mimetype);
+    const prepared = await prepareVisionImage(fileBuffer, detectedMime);
+    const hintCrop = typeof req.body.crop === 'string' ? req.body.crop : undefined;
+    const ragResult = await diagnoseLeafWithRAG(prepared.buffer, prepared.mimeType, hintCrop);
 
-  const reviewReason = isFinal
-    ? null
-    : rejected
-      ? 'not_a_plant'
-      : ragResult.status === 'UNSUPPORTED_CROP'
-        ? 'unsupported_crop'
-        : ragResult.status === 'UNSUPPORTED_DISEASE'
-          ? 'unsupported_disease'
-          : ragResult.status === 'NO_PROTOCOL'
-            ? 'no_protocol'
-            : !ragResult.is_grounded_rag && !healthy
-              ? 'ungrounded'
-              : 'low_confidence';
+    const ratio = confidenceRatio(ragResult.confidence);
+    const healthy = ragResult.is_healthy === true;
+    const rejected = ragResult.status === 'NOT_A_PLANT';
+    const isFinal =
+      !rejected &&
+      ratio >= 0.70 &&
+      (healthy || ragResult.is_grounded_rag === true);
 
-  const treatmentJson = JSON.stringify({
-    steps: ragResult.treatment_steps,
-    organic: ragResult.organic_treatment || [],
-    chemical: ragResult.chemical_treatment || [],
-    precautions: ragResult.precautions || [],
-    is_grounded_rag: ragResult.is_grounded_rag,
-    is_healthy: healthy,
-    pipeline_status: ragResult.status,
-    matched_protocol_id: ragResult.matched_protocol_id,
-    crop_en: ragResult.crop_en,
-    crop_bn: ragResult.crop_bn,
-    ai_disease_name: ragResult.disease_name,
-    ai_disease_name_en: ragResult.disease_name_en,
-    review_reason: reviewReason,
-  });
+    // Do not persist non-plant photos (e.g. notebook/blurry rejections) to storage.
+    let uploadResult: UploadResult = {
+      url: null,
+      storagePath: '',
+      isRemote: false,
+      filename: file.originalname,
+    };
 
-  const diagnosis = await prisma.diagnosis.create({
-    data: {
-      imageUrl: uploadResult.storagePath,
-      aiDetectedDisease:
-        ragResult.disease_name || ragResult.disease_name_en || 'Unknown',
-      confidenceScore: ratio,
-      treatmentSteps: treatmentJson,
-      // A photo with no crop leaf is a failed scan, not a case for a human.
-      status: rejected ? 'FAILED' : isFinal ? 'COMPLETED' : 'PENDING_REVIEW',
-      clientUuid,
-      userId: user.id,
-    },
-  });
+    if (!rejected) {
+      // Storage is not on the critical path: a bucket outage must still return the
+      // diagnosis the farmer is waiting for. Losing the photo is recoverable;
+      // losing the answer is not.
+      try {
+        uploadResult = await uploadCropScanImage(file.path, file.originalname, detectedMime);
+      } catch (storageError) {
+        console.error(
+          '[Diagnosis] Image storage failed, continuing without a stored photo:',
+          storageError instanceof Error ? storageError.message : storageError,
+        );
+        uploadResult = fallbackUpload(file.path);
+      }
+      if (!uploadResult.isRemote && uploadResult.storagePath.startsWith('local:')) {
+        keepLocalTempFile = true;
+      }
+    }
 
-  if (uploadResult.isRemote && fs.existsSync(file.path)) {
-    try {
-      fs.unlinkSync(file.path);
-    } catch {
-      // The remote copy is authoritative; a leftover temp file is harmless.
+    const reviewReason = isFinal
+      ? null
+      : rejected
+        ? 'not_a_plant'
+        : ragResult.status === 'UNSUPPORTED_CROP'
+          ? 'unsupported_crop'
+          : ragResult.status === 'UNSUPPORTED_DISEASE'
+            ? 'unsupported_disease'
+            : ragResult.status === 'NO_PROTOCOL'
+              ? 'no_protocol'
+              : !ragResult.is_grounded_rag && !healthy
+                ? 'ungrounded'
+                : 'low_confidence';
+
+    const treatmentJson = JSON.stringify({
+      steps: ragResult.treatment_steps,
+      steps_en: ragResult.treatment_steps_en || [],
+      organic: ragResult.organic_treatment || [],
+      chemical: ragResult.chemical_treatment || [],
+      precautions: ragResult.precautions || [],
+      is_grounded_rag: ragResult.is_grounded_rag,
+      is_healthy: healthy,
+      pipeline_status: ragResult.status,
+      matched_protocol_id: ragResult.matched_protocol_id,
+      disease_id: ragResult.disease_id ?? null,
+      sources: ragResult.sources || [],
+      active_ingredients: ragResult.active_ingredients || [],
+      regulatory_warnings: ragResult.regulatory_warnings || [],
+      crop_en: ragResult.crop_en,
+      crop_bn: ragResult.crop_bn,
+      ai_disease_name: ragResult.disease_name,
+      ai_disease_name_en: ragResult.disease_name_en,
+      review_reason: reviewReason,
+    });
+
+    const diagnosis = await prisma.diagnosis.create({
+      data: {
+        imageUrl: uploadResult.storagePath,
+        aiDetectedDisease:
+          ragResult.disease_name || ragResult.disease_name_en || 'Unknown',
+        confidenceScore: ratio,
+        treatmentSteps: treatmentJson,
+        // A photo with no crop leaf is a failed scan, not a case for a human.
+        status: rejected ? 'FAILED' : isFinal ? 'COMPLETED' : 'PENDING_REVIEW',
+        clientUuid,
+        userId: user.id,
+      },
+    });
+
+    res.status(200).json({ success: true, data: await toWireDiagnosis(diagnosis) });
+  } finally {
+    if (!keepLocalTempFile) {
+      cleanupTempFile(file.path);
     }
   }
-
-  res.status(200).json({ success: true, data: await toWireDiagnosis(diagnosis) });
 };
 
 export const getDiagnosisHistory = async (req: AuthRequest, res: Response): Promise<void> => {

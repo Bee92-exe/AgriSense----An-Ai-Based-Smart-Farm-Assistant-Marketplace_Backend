@@ -169,12 +169,48 @@ export const getProductById = async (req: Request, res: Response): Promise<void>
   res.status(200).json({ success: true, product: toWireProduct(product) });
 };
 
+interface DiagnosisTreatmentMeta {
+  disease_id?: string | null;
+  sources?: string[];
+  active_ingredients?: string[];
+  is_grounded_rag?: boolean;
+  is_healthy?: boolean;
+}
+
+function parseDiagnosisMeta(raw: string): DiagnosisTreatmentMeta {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as DiagnosisTreatmentMeta)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Extracts searchable generic ingredient tokens, stripping parenthetical brand aliases. */
+function ingredientSearchTerms(ingredients: string[]): string[] {
+  const terms: string[] = [];
+  for (const item of ingredients) {
+    const cleaned = item.trim();
+    if (!cleaned) continue;
+    const base = cleaned.replace(/\([^)]*\)/g, '').trim();
+    if (base.length >= 3) terms.push(base.toLowerCase());
+    const parenMatches = cleaned.match(/\(([^)]+)\)/g) ?? [];
+    for (const group of parenMatches) {
+      const inner = group.slice(1, -1).trim();
+      if (inner.length >= 3) terms.push(inner.toLowerCase());
+    }
+  }
+  return [...new Set(terms)];
+}
+
 /**
  * FR-16 products for a diagnosis.
  *
- * There is no curated disease-to-product mapping (a deliberate decision), so
- * this returns in-stock crop-protection items and says so in `match_reason_bn`.
- * It never claims a product treats the diagnosed disease.
+ * Uses the grounded protocol's `active_ingredients` when available to surface
+ * matching crop-protection items with explicit provenance; otherwise falls back
+ * to top-rated in-stock items and honestly marks them as general protection.
  */
 export const getMatchedProducts = async (req: AuthRequest, res: Response): Promise<void> => {
   const userId = req.user?.id;
@@ -182,24 +218,64 @@ export const getMatchedProducts = async (req: AuthRequest, res: Response): Promi
 
   const diagnosis = await prisma.diagnosis.findFirst({
     where: { id: String(req.params.diagnosisId), userId },
-    select: { id: true },
+    select: { id: true, treatmentSteps: true },
   });
   if (!diagnosis) {
     throw new AppError(404, 'not_found', 'Diagnosis not found', undefined, 'রোগ নির্ণয়ের তথ্য পাওয়া যায়নি।');
   }
 
-  const products = await prisma.product.findMany({
+  const meta = parseDiagnosisMeta(diagnosis.treatmentSteps);
+  const sources = Array.isArray(meta.sources)
+    ? meta.sources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  const activeIngredients = Array.isArray(meta.active_ingredients)
+    ? meta.active_ingredients.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    : [];
+  const canMatchByIngredient = meta.is_grounded_rag === true && !meta.is_healthy && activeIngredients.length > 0;
+  const searchTerms = canMatchByIngredient ? ingredientSearchTerms(activeIngredients) : [];
+
+  const candidates = await prisma.product.findMany({
     where: { stockLevel: { gt: 0 }, category: { in: ['Pesticide', 'Fungicide', 'Fertilizer'] } },
     include: vendorInclude,
     orderBy: { rating: 'desc' },
-    take: 6,
+    take: 30,
   });
+
+  const matched: Array<{ product: (typeof candidates)[number]; ingredient: string }> = [];
+  const fallback: Array<(typeof candidates)[number]> = [];
+
+  for (const product of candidates) {
+    const haystack = `${product.name} ${product.description ?? ''}`.toLowerCase();
+    const hit = searchTerms.find((term) => haystack.includes(term));
+    if (hit) {
+      matched.push({ product, ingredient: hit });
+    } else {
+      fallback.push(product);
+    }
+  }
+
+  const selected = [
+    ...matched.map((entry) => ({
+      ...toWireProduct(entry.product),
+      matched_by: 'active_ingredient' as const,
+      matched_ingredient: entry.ingredient,
+      match_reason_bn: `রোগের প্রোটোকলের সক্রিয় উপাদান (${entry.ingredient}) অনুযায়ী তালিকাভুক্ত — ব্যবহারের আগে কৃষি কর্মকর্তার পরামর্শ ও লেবেল যাচাই করুন।`,
+    })),
+    ...fallback.map((product) => ({
+      ...toWireProduct(product),
+      matched_by: 'general_protection' as const,
+      matched_ingredient: null,
+      match_reason_bn: 'কৃষি কর্মকর্তার পরামর্শ অনুযায়ী ব্যবহার করুন — এই তালিকা রোগভিত্তিক নয়।',
+    })),
+  ].slice(0, 6);
 
   res.status(200).json({
     success: true,
-    data: products.map((product) => ({
-      ...toWireProduct(product),
-      match_reason_bn: 'কৃষি কর্মকর্তার পরামর্শ অনুযায়ী ব্যবহার করুন — এই তালিকা রোগভিত্তিক নয়।',
-    })),
+    provenance: {
+      disease_id: meta.disease_id ?? null,
+      sources,
+      active_ingredients: activeIngredients,
+    },
+    data: selected,
   });
 };
