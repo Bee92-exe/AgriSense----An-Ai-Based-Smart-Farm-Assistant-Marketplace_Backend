@@ -136,19 +136,23 @@ describe('prepareVisionImage – image compression unit tests', () => {
       0x00, 0x3f, 0x00, 0xfb, 0xd4, 0xff, 0xd9,
     ]);
     if (targetBytes <= tiny.length) return tiny;
-    // Pad with a comment segment (0xFFFE) inserted after SOI (0xFFD8)
-    const padSize = targetBytes - tiny.length;
-    const commentHeader = Buffer.from([0xff, 0xfe]);
-    const commentLen = Buffer.allocUnsafe(2);
-    commentLen.writeUInt16BE(padSize + 2, 0);
-    const commentData = Buffer.alloc(padSize, 0x20); // spaces
-    return Buffer.concat([
-      tiny.slice(0, 2),         // SOI (FFD8)
-      commentHeader,
-      commentLen,
-      commentData,
-      tiny.slice(2),            // rest of JPEG
-    ]);
+    // JPEG comment segments (0xFFFE) have a 16-bit length field that includes
+    // the 2-byte length itself, so max payload per segment is 65533 bytes.
+    // Split the padding across as many segments as needed.
+    const MAX_COMMENT_PAYLOAD = 65533;
+    let remaining = targetBytes - tiny.length;
+    const segments: Buffer[] = [tiny.slice(0, 2)]; // SOI
+    while (remaining > 0) {
+      const chunkSize = Math.min(remaining, MAX_COMMENT_PAYLOAD);
+      const commentHeader = Buffer.from([0xff, 0xfe]);
+      const commentLen = Buffer.allocUnsafe(2);
+      commentLen.writeUInt16BE(chunkSize + 2, 0);
+      const commentData = Buffer.alloc(chunkSize, 0x20); // spaces
+      segments.push(commentHeader, commentLen, commentData);
+      remaining -= chunkSize;
+    }
+    segments.push(tiny.slice(2)); // rest of JPEG
+    return Buffer.concat(segments);
   }
 
   it('passes through a tiny JPEG unchanged (compressed=false, outputBytes=originalBytes)', async () => {

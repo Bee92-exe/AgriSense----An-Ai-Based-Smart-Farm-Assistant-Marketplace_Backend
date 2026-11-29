@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AppError } from '../lib/errors';
 import { detectRegion, normalizeDialect } from '../services/dialectService';
 import { answerVoiceQueryWithRAG } from '../services/ragService';
+import { transcribeAudio, MAX_AUDIO_BYTES } from '../services/transcribeService';
 import { synthesizeSpeech } from '../services/ttsService';
 
 function queryFrom(req: Request): string {
@@ -31,6 +32,127 @@ function dialectMeta(transcript: string) {
   };
 }
 
+// ─── Navigation intent table ──────────────────────────────────────────────────
+//
+// Each rule carries a list of keyword groups (ANY token in a group → match).
+// The rule with the most keyword hits wins. This is more robust than sequential
+// `.includes()` checks, and it degrades gracefully when the transcript is noisy.
+//
+// 'weight' controls tie-breaking when two rules have the same hit count.
+
+interface IntentRule {
+  intent: 'navigate' | 'get_weather' | 'ask';
+  destination?: string;
+  /** Groups of synonymous keywords; any single group match counts as one hit. */
+  keywordGroups: ReadonlyArray<ReadonlyArray<string>>;
+  weight: number;
+}
+
+const INTENT_RULES: ReadonlyArray<IntentRule> = [
+  {
+    intent: 'navigate',
+    destination: 'haat_bazar',
+    weight: 1,
+    keywordGroups: [
+      ['বাজার', 'হাট', 'হাটবাজার'],
+      ['পণ্য', 'পন্য', 'জিনিস', 'মাল'],
+      ['দোকান', 'বিক্রি', 'কেনা', 'কিনব', 'কিনতে'],
+      ['দাম', 'মূল্য', 'রেট'],
+      ['কৃষি বাজার', 'এগ্রো'],
+    ],
+  },
+  {
+    intent: 'get_weather',
+    destination: 'weather',
+    weight: 1,
+    keywordGroups: [
+      ['আবহাওয়া', 'মৌসুম'],
+      ['বৃষ্টি', 'বর্ষা', 'বন্যা', 'খরা'],
+      ['তাপমাত্রা', 'গরম', 'ঠান্ডা'],
+      ['বাতাস', 'ঝড়', 'টর্নেডো'],
+      ['রোদ', 'মেঘ', 'কুয়াশা'],
+    ],
+  },
+  {
+    intent: 'navigate',
+    destination: 'diagnosis',
+    weight: 2,     // higher weight: scan intent is clearer than weather
+    keywordGroups: [
+      ['স্ক্যান', 'স্ক্যানিং'],
+      ['ছবি', 'ফটো', 'ফোটো'],
+      ['ক্যামেরা', 'ক্যাম'],
+      ['রোগ', 'রোগ নির্ণয়', 'পাতা', 'গাছ'],
+      ['পোকা', 'কীটপতঙ্গ'],
+    ],
+  },
+  {
+    intent: 'navigate',
+    destination: 'history',
+    weight: 1,
+    keywordGroups: [
+      ['ইতিহাস', 'হিস্ট্রি'],
+      ['আগের', 'পূর্বের'],
+      ['রিপোর্ট', 'রেকর্ড', 'তথ্য'],
+      ['ফলাফল', 'ডায়াগনসিস'],
+    ],
+  },
+  {
+    intent: 'navigate',
+    destination: 'orders',
+    weight: 1,
+    keywordGroups: [
+      ['অর্ডার', 'অর্ডারি'],
+      ['কেনাকাটা', 'শপিং'],
+      ['পার্সেল', 'ডেলিভারি'],
+      ['ব্যাগ', 'কার্ট'],
+    ],
+  },
+];
+
+interface IntentMatch {
+  intent: 'navigate' | 'get_weather' | 'ask';
+  destination?: string;
+  confidence: number;
+  hit_count: number;
+}
+
+/**
+ * Scores each intent rule against the normalised transcript and returns the
+ * best match, or null when no rule meets the minimum hit threshold.
+ */
+function matchIntent(normalizedText: string): IntentMatch | null {
+  const lower = normalizedText.toLowerCase();
+  let best: IntentMatch | null = null;
+
+  for (const rule of INTENT_RULES) {
+    let hitCount = 0;
+    for (const group of rule.keywordGroups) {
+      if (group.some((kw) => lower.includes(kw))) hitCount++;
+    }
+    if (hitCount === 0) continue;
+
+    const totalGroups = rule.keywordGroups.length;
+    // Confidence = fraction of groups matched, weighted by rule.weight.
+    const rawConf = hitCount / totalGroups;
+    const weightedConf = Math.min(0.99, rawConf * rule.weight);
+    const conf = Math.min(0.99, 0.70 + weightedConf * 0.29); // scale to [0.70, 0.99]
+
+    if (!best || hitCount > best.hit_count || (hitCount === best.hit_count && conf > best.confidence)) {
+      best = {
+        intent: rule.intent,
+        destination: rule.destination,
+        confidence: +conf.toFixed(2),
+        hit_count: hitCount,
+      };
+    }
+  }
+
+  // Require at least 1 keyword group match to claim a navigation intent.
+  return best && best.hit_count >= 1 ? best : null;
+}
+
+// ─── Handlers ─────────────────────────────────────────────────────────────────
+
 export const askAiHandler = async (req: Request, res: Response): Promise<void> => {
   const query = queryFrom(req);
   const meta = dialectMeta(query);
@@ -54,7 +176,7 @@ export const askAiHandler = async (req: Request, res: Response): Promise<void> =
 export const interpretVoiceHandler = async (req: Request, res: Response): Promise<void> => {
   const transcript = typeof req.body.transcript === 'string' ? req.body.transcript : '';
   const meta = dialectMeta(transcript);
-  const clean = meta.normalized_text.trim().toLowerCase();
+  const clean = meta.normalized_text.trim();
 
   if (!clean) {
     res.json({
@@ -70,27 +192,22 @@ export const interpretVoiceHandler = async (req: Request, res: Response): Promis
   }
 
   // Navigation is intentionally deterministic and costs no model call.
-  if (clean.includes('বাজার') || clean.includes('হাট') || clean.includes('পণ্য') || clean.includes('দোকান')) {
-    res.json({ success: true, intent: 'navigate', destination: 'haat_bazar', confidence: 0.95, transcript, ...meta, found: true, offer_expert: false });
-    return;
-  }
-  if (clean.includes('আবহাওয়া') || clean.includes('বৃষ্টি') || clean.includes('তাপমাত্রা')) {
-    res.json({ success: true, intent: 'get_weather', destination: 'weather', confidence: 0.95, transcript, ...meta, found: true, offer_expert: false });
-    return;
-  }
-  if (clean.includes('স্ক্যান') || clean.includes('ছবি') || clean.includes('ক্যামেরা')) {
-    res.json({ success: true, intent: 'navigate', destination: 'diagnosis', confidence: 0.95, transcript, ...meta, found: true, offer_expert: false });
-    return;
-  }
-  if (clean.includes('ইতিহাস') || clean.includes('আগের রিপোর্ট')) {
-    res.json({ success: true, intent: 'navigate', destination: 'history', confidence: 0.95, transcript, ...meta, found: true, offer_expert: false });
-    return;
-  }
-  if (clean.includes('অর্ডার') || clean.includes('কেনাকাটা')) {
-    res.json({ success: true, intent: 'navigate', destination: 'orders', confidence: 0.95, transcript, ...meta, found: true, offer_expert: false });
+  const navMatch = matchIntent(clean);
+  if (navMatch) {
+    res.json({
+      success: true,
+      intent: navMatch.intent,
+      destination: navMatch.destination,
+      confidence: navMatch.confidence,
+      transcript,
+      ...meta,
+      found: true,
+      offer_expert: false,
+    });
     return;
   }
 
+  // Fall through to RAG for agronomic questions.
   const result = await answerVoiceQueryWithRAG(clean);
   res.json({
     success: true,
@@ -123,4 +240,44 @@ export const speakVoiceHandler = async (req: Request, res: Response): Promise<vo
   const language = typeof req.body.language === 'string' ? req.body.language : 'bn';
   const speech = await synthesizeSpeech(text, language === 'en' ? 'en-US' : 'bn-BD');
   res.status(200).json({ success: true, ...speech });
+};
+
+/**
+ * POST /api/voice/transcribe
+ *
+ * Accepts a multipart audio file and returns a Bangla transcript via Gemini
+ * audio understanding. Intended for regional dialects where Android on-device
+ * ASR fails.
+ *
+ * Request fields:
+ *   - audio (file, required): the audio recording (webm/mp4/ogg/wav/aac/mp3).
+ *   - language (string, optional): 'bn' (default) or 'en'.
+ *
+ * Response:
+ *   { success, transcript, normalized_text, replacements, dialect_region,
+ *     dialect_confidence, language_hint, model }
+ */
+export const transcribeVoiceHandler = async (req: Request, res: Response): Promise<void> => {
+  const file = req.file;
+  if (!file) {
+    throw new AppError(400, 'validation_error', 'No audio file uploaded', undefined, 'কোনো অডিও ফাইল আপলোড করা হয়নি।');
+  }
+
+  if (file.size > MAX_AUDIO_BYTES) {
+    throw new AppError(413, 'audio_too_large', 'Audio file must be at most 25 MB', undefined, 'অডিও ফাইলটি ২৫ মেগাবাইটের বেশি হওয়া উচিত নয়।');
+  }
+
+  const languageHint = typeof req.body.language === 'string' && req.body.language === 'en' ? 'en' : 'bn';
+  const mimeType = file.mimetype || 'audio/webm';
+
+  const sttResult = await transcribeAudio(file.buffer, mimeType, languageHint);
+  const meta = dialectMeta(sttResult.transcript);
+
+  res.status(200).json({
+    success: true,
+    transcript: sttResult.transcript,
+    ...meta,
+    language_hint: sttResult.language_hint,
+    model: sttResult.model,
+  });
 };

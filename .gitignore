@@ -13,3 +13,6 @@ __pycache__/
 
 # Runtime uploads (diagnosis images)
 uploads/
+
+# TTS disk cache — synthesised MP3s keyed by SHA-256; excluded from VCS
+tts_cache/
