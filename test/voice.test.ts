@@ -81,6 +81,20 @@ describe('voice gender preference', () => {
     expect(update.body.code).toBe('validation_error');
   });
 
+  it('rejects a non-string voice rather than coercing it', async () => {
+    const { access } = await registerFarmer();
+
+    // String(['MALE']) is 'MALE', so coercing would accept this as a real
+    // choice. The value has to be a string to be a setting.
+    const update = await request(app)
+      .put('/api/users/me')
+      .set(auth(access))
+      .send({ voiceGender: ['MALE'] });
+
+    expect(update.status).toBe(400);
+    expect(update.body.code).toBe('validation_error');
+  });
+
   it('rejects an unknown voice on the speech endpoint before synthesising', async () => {
     const { access, userId } = await registerFarmer();
     // A new registration is pending, and /api/ai refuses a pending account

@@ -49,12 +49,19 @@ const GOOGLE_TIMEOUT_MS = 30_000;
 interface VoiceChoice {
   name: string;
   languageCode: string;
+  /// The voice actually chosen. It differs from the request when the API has no
+  /// voice of the requested gender, and the caller needs to know that.
+  gender: VoiceGender;
 }
 
 interface CacheEntry {
   audio: string;
   mime: string;
   voice: string;
+  /// The voice this clip was made in. Stored with the entry because a cache hit
+  /// has to report the same thing as the synthesis that produced it — a male
+  /// request served female audio from cache must say female.
+  gender: VoiceGender;
 }
 
 /// Keyed by `${languageCode}:${gender}`. Keying on language alone would hand a
@@ -122,8 +129,15 @@ function readDiskCache(hash: string): CacheEntry | null {
   const metaPath = path.join(DISK_CACHE_DIR, `${hash}.json`);
   try {
     const audio = fs.readFileSync(mp3Path).toString('base64');
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { mime: string; voice: string };
-    return { audio, mime: meta.mime, voice: meta.voice };
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+      mime: string;
+      voice: string;
+      gender?: VoiceGender;
+    };
+    // An entry that does not record its voice is a miss, not a guess: serving it
+    // would report a gender the audio may not have.
+    if (!meta.gender) return null;
+    return { audio, mime: meta.mime, voice: meta.voice, gender: meta.gender };
   } catch {
     return null;
   }
@@ -135,7 +149,10 @@ function writeDiskCache(hash: string, entry: CacheEntry): void {
   const metaPath = path.join(DISK_CACHE_DIR, `${hash}.json`);
   try {
     fs.writeFileSync(mp3Path, Buffer.from(entry.audio, 'base64'));
-    fs.writeFileSync(metaPath, JSON.stringify({ mime: entry.mime, voice: entry.voice }));
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({ mime: entry.mime, voice: entry.voice, gender: entry.gender }),
+    );
     evictDiskCacheIfNeeded();
   } catch (err) {
     console.warn('[TTS] disk cache write failed:', err instanceof Error ? err.message : err);
@@ -228,9 +245,11 @@ async function pickVoice(
     voices.find((voice) => voice.ssmlGender === gender) ??
     voices.find((voice) => voice.ssmlGender === 'FEMALE') ??
     voices[0]!;
+  const resolved: VoiceGender = chosen.ssmlGender === 'MALE' ? 'MALE' : 'FEMALE';
   const choice: VoiceChoice = {
     name: chosen.name ?? '',
     languageCode: chosen.languageCodes?.[0] ?? languageCode,
+    gender: resolved,
   };
   voiceByLanguage.set(cacheKey, choice);
   return choice;
@@ -281,6 +300,7 @@ async function synthesizeWithSidecar(
       audio_base64?: string;
       mime_type?: string;
       voice?: string;
+      gender?: string;
       elapsed_seconds?: number;
     };
     if (!payload.audio_base64) {
@@ -290,10 +310,14 @@ async function synthesizeWithSidecar(
     console.info(
       `[TTS] sidecar synthesised ${text.length} chars in ${payload.elapsed_seconds ?? '?'}s`,
     );
+    // The sidecar echoes the voice it used. A sidecar older than the gender
+    // support ignores the field entirely, so fall back to what was asked for.
+    const served: VoiceGender = payload.gender === 'MALE' ? 'MALE' : payload.gender === 'FEMALE' ? 'FEMALE' : gender;
     return {
       audio: payload.audio_base64,
       mime: payload.mime_type ?? 'audio/wav',
       voice: payload.voice ?? 'bangla-tts',
+      gender: served,
     };
   } catch (error) {
     const reason = error instanceof Error ? error.name : 'unknown';
@@ -350,7 +374,7 @@ export async function synthesizeSpeech(
       mime_type: memHit.mime,
       voice: memHit.voice,
       language,
-      voice_gender: voiceGender,
+      voice_gender: memHit.gender,
       cached: true,
       cache_tier: 'memory',
     };
@@ -370,7 +394,7 @@ export async function synthesizeSpeech(
       mime_type: diskHit.mime,
       voice: diskHit.voice,
       language,
-      voice_gender: voiceGender,
+      voice_gender: diskHit.gender,
       cached: true,
       cache_tier: 'disk',
     };
@@ -391,7 +415,7 @@ export async function synthesizeSpeech(
       mime_type: local.mime,
       voice: local.voice,
       language,
-      voice_gender: voiceGender,
+      voice_gender: local.gender,
       cached: false,
       cache_tier: 'sidecar',
     };
@@ -424,7 +448,12 @@ export async function synthesizeSpeech(
     throw unavailable();
   }
 
-  const entry: CacheEntry = { audio: payload.audioContent, mime: 'audio/mpeg', voice: voice.name };
+  const entry: CacheEntry = {
+    audio: payload.audioContent,
+    mime: 'audio/mpeg',
+    voice: voice.name,
+    gender: voice.gender,
+  };
 
   // Write to both caches (non-blocking best-effort for disk)
   memCache.set(hash, entry);
@@ -439,7 +468,7 @@ export async function synthesizeSpeech(
     mime_type: entry.mime,
     voice: entry.voice,
     language,
-    voice_gender: voiceGender,
+    voice_gender: entry.gender,
     cached: false,
     cache_tier: 'api',
   };

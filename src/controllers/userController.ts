@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
-import type { VoiceGender } from '@prisma/client';
 import prisma from '../config/db';
+import { parseVoiceGender } from '../lib/voice';
 import { AppError } from '../lib/errors';
 import { publicUserSelect, toPublicUser } from '../lib/serializers';
 import { AuthRequest } from '../middleware/authMiddleware';
@@ -18,25 +18,6 @@ export const getMyProfile = async (req: AuthRequest, res: Response): Promise<voi
 
   res.status(200).json({ success: true, user: toPublicUser(user) });
 };
-
-/**
- * Validates the voice value before it reaches Prisma.
- *
- * An unchecked string here would be a 500 from the database rather than a 400
- * from the API, and the app would show "something went wrong" instead of "that
- * is not a voice".
- */
-function parseVoiceGender(raw: unknown): VoiceGender {
-  const value = String(raw ?? '').trim().toUpperCase();
-  if (value === 'FEMALE' || value === 'MALE') return value;
-  throw new AppError(
-    400,
-    'validation_error',
-    "voiceGender must be 'FEMALE' or 'MALE'",
-    undefined,
-    'কণ্ঠস্বর হয় নারী বা পুরুষ হতে হবে।',
-  );
-}
 
 export const updateMyProfile = async (req: AuthRequest, res: Response): Promise<void> => {
   const userId = req.user?.id;

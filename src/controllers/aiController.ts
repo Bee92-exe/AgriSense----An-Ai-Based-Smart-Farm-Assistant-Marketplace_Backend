@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import type { VoiceGender } from '@prisma/client';
 import { AppError } from '../lib/errors';
 import { AuthRequest } from '../middleware/authMiddleware';
+import { parseOptionalVoiceGender } from '../lib/voice';
 import { detectRegion, normalizeDialect } from '../services/dialectService';
 import { answerVoiceQueryWithRAG } from '../services/ragService';
 import { transcribeAudio, MAX_AUDIO_BYTES } from '../services/transcribeService';
@@ -245,28 +246,6 @@ export const normalizeVoiceHandler = async (req: Request, res: Response): Promis
   res.json({ success: true, transcript, ...dialectMeta(transcript) });
 };
 
-/**
- * Reads an optional voice override from the body.
- *
- * The stored preference is the default, but a request may name a voice: the
- * settings screen has to let someone hear a voice before committing to it, and
- * that preview must not require saving first. Anything unrecognised is rejected
- * rather than ignored — silently answering in the other voice would look like
- * the setting did not save.
- */
-function requestedGender(raw: unknown): VoiceGender | null {
-  if (raw === undefined || raw === null || raw === '') return null;
-  const value = String(raw).trim().toUpperCase();
-  if (value === 'FEMALE' || value === 'MALE') return value;
-  throw new AppError(
-    400,
-    'validation_error',
-    "voice must be 'FEMALE' or 'MALE'",
-    undefined,
-    'কণ্ঠস্বর হয় নারী বা পুরুষ হতে হবে।',
-  );
-}
-
 /** Bangla (or English) speech for a line of text, synthesised on the server. */
 export const speakVoiceHandler = async (req: AuthRequest, res: Response): Promise<void> => {
   const text = req.body.text ?? req.body.reply ?? req.body.answer_text;
@@ -274,7 +253,13 @@ export const speakVoiceHandler = async (req: AuthRequest, res: Response): Promis
     throw new AppError(400, 'validation_error', 'Text is required', undefined, 'পড়ার জন্য লেখা দিন।');
   }
   const language = typeof req.body.language === 'string' ? req.body.language : 'bn';
-  const override = requestedGender(req.body.voice ?? req.body.voiceGender ?? req.body.voice_gender);
+  // An optional override, so the settings screen can hear a voice before
+  // committing to it. Anything unrecognised is rejected rather than ignored:
+  // silently answering in the other voice would look like the setting did not
+  // save.
+  const override = parseOptionalVoiceGender(
+    req.body.voice ?? req.body.voiceGender ?? req.body.voice_gender,
+  );
   // authenticateToken already loaded the row, so the stored preference costs
   // nothing here; falling back to FEMALE only matters for a user row that
   // somehow predates the column.

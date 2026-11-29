@@ -38,11 +38,15 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
  && chown -R appuser:appuser /app /models
 USER appuser
 
+# The speaker defaults live in server.py (female 15, male 8) rather than here.
+# Setting PIPER_SPEAKER_FEMALE in the image would mask a PIPER_SPEAKER passed at
+# run time, so an existing deployment that sets only the old variable would be
+# silently moved to 15 on upgrade. Both PIPER_SPEAKER (legacy, female) and
+# PIPER_SPEAKER_FEMALE / PIPER_SPEAKER_MALE still override the defaults.
+#
 # 0.0.0.0 inside the container: the sidecar is only reachable on the compose
 # network, never published to the host.
 ENV PIPER_VOICE=/models/bn_BD-google-medium.onnx \
-    PIPER_SPEAKER_FEMALE=15 \
-    PIPER_SPEAKER_MALE=8 \
     BANGLA_TTS_HOST=0.0.0.0 \
     BANGLA_TTS_PORT=5050
 
