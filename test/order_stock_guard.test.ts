@@ -31,6 +31,7 @@ let farmerToken = '';
 let farmerId = '';
 let scarceId = '';
 let emptyId = '';
+let spareId = '';
 
 function nextMobile(): string {
   const digits = crypto.randomInt(0, 100_000_000).toString().padStart(8, '0');
@@ -115,9 +116,21 @@ beforeAll(async () => {
     select: { id: true },
   });
 
+  const spare = await prisma.product.create({
+    data: {
+      name: 'Plentiful seed pack',
+      category: 'Seeds',
+      price: 90,
+      stockLevel: 5,
+      vendorId: vendor.vendorId!,
+    },
+    select: { id: true },
+  });
+
   scarceId = scarce.id;
   emptyId = empty.id;
-  createdProductIds.push(scarce.id, empty.id);
+  spareId = spare.id;
+  createdProductIds.push(scarce.id, empty.id, spare.id);
 
   farmerToken = await login(farmer.mobileNumber);
 }, 30_000);
@@ -127,6 +140,7 @@ afterEach(async () => {
   await prisma.order.deleteMany({ where: { userId: farmerId } });
   await prisma.product.update({ where: { id: scarceId }, data: { stockLevel: 1 } });
   await prisma.product.update({ where: { id: emptyId }, data: { stockLevel: 0 } });
+  await prisma.product.update({ where: { id: spareId }, data: { stockLevel: 5 } });
 });
 
 afterAll(async () => {
@@ -182,7 +196,13 @@ describe('checkout stock reservation', () => {
     const pending = request(app)
       .post('/api/orders')
       .set('Authorization', `Bearer ${farmerToken}`)
-      .send({ items: cart([{ id: scarceId, quantity: 1 }]) })
+      .send({
+        items: cart([
+          // Reserved first, and must come back when the next line loses.
+          { id: spareId, quantity: 1 },
+          { id: scarceId, quantity: 1 },
+        ]),
+      })
       .then((response) => response);
 
     // Long enough for the preflight to read the old value and the update to
@@ -198,6 +218,9 @@ describe('checkout stock reservation', () => {
     // this proves the write itself refused, rather than an earlier check.
     expect(response.body.message).toContain('Stock changed while placing the order');
     expect(await prisma.order.count({ where: { userId: farmerId } })).toBe(0);
+    // The spare line was reserved before the contended one lost. A rejected
+    // cart must not consume it.
+    expect(await stockOf(spareId)).toBe(5);
   }, 30_000);
 
   it('refuses a sold-out line before writing anything', async () => {
