@@ -22,6 +22,11 @@ import { VISION_MODEL } from './rag/gemini';
 const GEMINI_STT_MODEL = VISION_MODEL;
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
+/// Same ceiling as the RAG call in `rag/gemini.ts`. Without it a stalled Gemini
+/// request holds the upload until the client or the socket gives up, and the
+/// audio file with it.
+const GEMINI_TIMEOUT_MS = 20_000;
+
 /** MIME types that Gemini's audio understanding accepts inline. */
 const SUPPORTED_AUDIO_MIME: ReadonlySet<string> = new Set([
   'audio/webm',
@@ -138,6 +143,7 @@ export async function transcribeAudio(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(requestBody),
+    signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
   });
 
   if (!response.ok) {
