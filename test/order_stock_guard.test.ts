@@ -176,10 +176,14 @@ describe('checkout stock reservation', () => {
 
     await locked;
 
+    // `.then()` starts the request now. A supertest `Test` is lazy — without
+    // this it does not dispatch until it is awaited, which happens after the
+    // blocker has already committed and the race is over.
     const pending = request(app)
       .post('/api/orders')
       .set('Authorization', `Bearer ${farmerToken}`)
-      .send({ items: cart([{ id: scarceId, quantity: 1 }]) });
+      .send({ items: cart([{ id: scarceId, quantity: 1 }]) })
+      .then((response) => response);
 
     // Long enough for the preflight to read the old value and the update to
     // block on the lock; the blocker then commits and releases it.
