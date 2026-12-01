@@ -149,27 +149,52 @@ const cart = (items: Array<{ id: string; quantity: number }>) =>
   items.map((item) => ({ product_id: item.id, quantity: item.quantity }));
 
 describe('checkout stock reservation', () => {
-  it('rolls back the earlier reservation when a later one loses the guard', async () => {
-    // The same product twice. `parseItems` does not merge duplicate lines and
-    // the preflight reads one cached row, so both lines pass the preflight with
-    // stock 1 — the second `updateMany` is what fails. That is the guard, and
-    // reaching it this way needs no timing.
-    const response = await request(app)
+  it('rejects the line when the row changes under it', async () => {
+    // The guard can only be reached by a real race: a duplicate cart line is
+    // rejected with 400 and the preflight catches everything else. So the race
+    // is staged — a transaction holds the row and drops stock to 0 without
+    // committing, the checkout passes the preflight against the old value, then
+    // blocks on the row lock. When the blocker commits, the guarded update
+    // re-evaluates its WHERE and matches nothing.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let acquired!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      acquired = resolve;
+    });
+
+    const blocker = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`UPDATE "Product" SET "stockLevel" = 0 WHERE "id" = ${scarceId}::uuid`;
+        acquired();
+        await held;
+      },
+      { timeout: 15_000, maxWait: 5_000 },
+    );
+
+    await locked;
+
+    const pending = request(app)
       .post('/api/orders')
       .set('Authorization', `Bearer ${farmerToken}`)
-      .send({
-        items: cart([
-          { id: scarceId, quantity: 1 },
-          { id: scarceId, quantity: 1 },
-        ]),
-      });
+      .send({ items: cart([{ id: scarceId, quantity: 1 }]) });
+
+    // Long enough for the preflight to read the old value and the update to
+    // block on the lock; the blocker then commits and releases it.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    release();
+    await blocker;
+
+    const response = await pending;
 
     expect(response.status).toBe(409);
-    // The first line was reserved before the second failed. Without the
-    // transaction the farmer loses a unit for an order that never existed.
-    expect(await stockOf(scarceId)).toBe(1);
+    // The guard's message, not the preflight's ("Not enough stock for ..."):
+    // this proves the write itself refused, rather than an earlier check.
+    expect(response.body.message).toContain('Stock changed while placing the order');
     expect(await prisma.order.count({ where: { userId: farmerId } })).toBe(0);
-  });
+  }, 30_000);
 
   it('refuses a sold-out line before writing anything', async () => {
     const response = await request(app)
