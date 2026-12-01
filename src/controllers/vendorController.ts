@@ -329,7 +329,22 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response): Promis
   }
 
   const updated = await prisma.$transaction(async (tx) => {
-    await tx.order.update({ where: { id: order.id }, data: { status: next } });
+    // Claim the transition against the status we validated above. If a farmer
+    // cancels or another vendor action wins the race, this prevents duplicate
+    // status events and, for rejection, duplicate stock restoration.
+    const claimed = await tx.order.updateMany({
+      where: { id: order.id, vendorId: vendor.id, status: order.status },
+      data: { status: next },
+    });
+    if (claimed.count !== 1) {
+      throw new AppError(
+        409,
+        'invalid_transition',
+        'The order changed while updating its status',
+        undefined,
+        'অর্ডারের অবস্থা বদলে গেছে। আবার হালনাগাদ করুন।',
+      );
+    }
     await tx.orderEvent.create({ data: { orderId: order.id, status: next } });
 
     if (next === 'REJECTED') {
