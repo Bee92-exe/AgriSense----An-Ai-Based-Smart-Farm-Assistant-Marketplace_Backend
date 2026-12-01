@@ -139,12 +139,28 @@ export async function transcribeAudio(
   };
 
   const url = `${GEMINI_API_BASE}/models/${GEMINI_STT_MODEL}:generateContent?key=${encodeURIComponent(key)}`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+    });
+  } catch (error) {
+    // A deadline, a DNS failure and a dropped socket are the same thing to the
+    // caller: nothing was transcribed. Without this they reach the global
+    // handler as a 500 with no Bangla message and no retryable code.
+    const reason = error instanceof Error ? error.name : 'unknown';
+    console.warn(`[STT] Gemini request failed (${reason})`);
+    throw new AppError(
+      502,
+      'stt_error',
+      'Audio transcription failed',
+      undefined,
+      'কণ্ঠস্বর শনাক্তকরণে সমস্যা হয়েছে।',
+    );
+  }
 
   if (!response.ok) {
     const detail = await response.text();
