@@ -20,7 +20,7 @@ const SOURCE_NAMES: Record<string, string> = {
   'krishibarta24.com': 'কৃষি বার্তা ২৪',
 };
 
-const USER_AGENT = 'AgriSenseBot/1.0 (news ingest; +https://github.com/Bee92-exe)';
+export const USER_AGENT = 'AgriSenseBot/1.0 (news ingest; +https://github.com/Bee92-exe)';
 
 /// One listing page never needs every card; the feed is daily, not an archive.
 const MAX_ARTICLES_PER_LISTING = 12;

@@ -119,6 +119,7 @@ model User {
   adminAuditLogs      AdminAuditLog[]      @relation("AdminAuditActor")
   newsAuthored        NewsItem[]           @relation("NewsAuthor")
   newsReads           NewsRead[]           @relation("NewsReader")
+  newsSaves           NewsSave[]           @relation("NewsSaver")
 
   // Community surfaces (expert articles, questions, consultations)
   articleLikes        ArticleLike[]        @relation("ArticleLikes")
@@ -438,6 +439,7 @@ model NewsItem {
   authorId          String?      @db.Uuid
   author            User?        @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
   reads             NewsRead[]
+  saves             NewsSave[]
 
   @@index([status, publishedAt])
   @@index([category])
@@ -455,6 +457,20 @@ model NewsRead {
 
   @@id([newsId, userId])
   @@index([userId])
+}
+
+/// A farmer's bookmark. Separate from NewsRead: reading is automatic and drives
+/// the unread dot, saving is a deliberate "read this again later", and the two
+/// lists are shown in different places. The id pair makes saving idempotent.
+model NewsSave {
+  newsId  String   @db.Uuid
+  news    NewsItem @relation(fields: [newsId], references: [id], onDelete: Cascade)
+  userId  String   @db.Uuid
+  user    User     @relation("NewsSaver", fields: [userId], references: [id], onDelete: Cascade)
+  savedAt DateTime @default(now())
+
+  @@id([newsId, userId])
+  @@index([userId, savedAt])
 }
 
 // ------------------------------------------

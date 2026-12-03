@@ -4,6 +4,7 @@ import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { startNewsIngest } from '../services/newsIngest';
+import { USER_AGENT } from '../services/newsScraper';
 
 /** The enum values the app can render; anything else is a client mistake. */
 const CATEGORIES = ['DISEASE', 'PEST', 'VIRUS', 'NUTRIENT_DEFICIENCY', 'WEATHER', 'MARKET', 'ADVISORY'] as const;
@@ -42,7 +43,7 @@ function toWire(item: {
   publishedAt: Date | null;
   imageUrls: string[];
   isUrgent: boolean;
-}, isRead: boolean) {
+}, isRead: boolean, isSaved = false) {
   return {
     id: item.id,
     title_bn: item.titleBn,
@@ -61,6 +62,7 @@ function toWire(item: {
     images: item.imageUrls,
     is_urgent: item.isUrgent,
     read: isRead,
+    saved: isSaved,
   };
 }
 
@@ -96,19 +98,28 @@ export const listNews = async (req: AuthRequest, res: Response): Promise<void> =
   ]);
 
   const readIds = new Set<string>();
+  const savedIds = new Set<string>();
   if (req.user?.id && items.length > 0) {
-    const reads = await prisma.newsRead.findMany({
-      where: { userId: req.user.id, newsId: { in: items.map((i) => i.id) } },
-      select: { newsId: true },
-    });
+    const ids = items.map((i) => i.id);
+    const [reads, saves] = await Promise.all([
+      prisma.newsRead.findMany({
+        where: { userId: req.user.id, newsId: { in: ids } },
+        select: { newsId: true },
+      }),
+      prisma.newsSave.findMany({
+        where: { userId: req.user.id, newsId: { in: ids } },
+        select: { newsId: true },
+      }),
+    ]);
     for (const read of reads) readIds.add(read.newsId);
+    for (const save of saves) savedIds.add(save.newsId);
   }
 
   res.status(200).json({
     success: true,
     page,
     total,
-    items: items.map((item) => toWire(item, readIds.has(item.id))),
+    items: items.map((item) => toWire(item, readIds.has(item.id), savedIds.has(item.id))),
   });
 };
 
@@ -118,13 +129,21 @@ export const getNews = async (req: AuthRequest, res: Response): Promise<void> =>
     throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
   }
 
-  const read = req.user?.id
-    ? await prisma.newsRead.findUnique({
-        where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
-      })
-    : null;
+  const [read, save] = req.user?.id
+    ? await Promise.all([
+        prisma.newsRead.findUnique({
+          where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
+        }),
+        prisma.newsSave.findUnique({
+          where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
+        }),
+      ])
+    : [null, null];
 
-  res.status(200).json({ success: true, item: toWire(item, Boolean(read)) });
+  res.status(200).json({
+    success: true,
+    item: toWire(item, Boolean(read), Boolean(save)),
+  });
 };
 
 /** FR-46: idempotent read receipt. */
@@ -145,6 +164,143 @@ export const markNewsRead = async (req: AuthRequest, res: Response): Promise<voi
   });
 
   res.status(204).send();
+};
+
+/**
+ * GET /news/:id/image/:index — the publisher's picture, relayed through us.
+ *
+ * Not a hotlink, for two reasons: the app also runs on Flutter web, where an
+ * image without CORS headers cannot be decoded at all, and several publishers
+ * only answer a browser-shaped request. Only an image this item already stores
+ * can be fetched, so the client cannot turn this route into an open proxy.
+ */
+export const getNewsImage = async (req: AuthRequest, res: Response): Promise<void> => {
+  const index = Number(req.params.index);
+  const item = await prisma.newsItem.findUnique({
+    where: { id: String(req.params.id) },
+    select: { imageUrls: true, status: true },
+  });
+  // Draft and archived rows keep their pictures on the same public path, so the
+  // gate is here rather than in the router.
+  if (
+    !item ||
+    item.status !== 'PUBLISHED' ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= item.imageUrls.length
+  ) {
+    throw new AppError(404, 'not_found', 'News image not found');
+  }
+
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetch(item.imageUrls[index], {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(8_000),
+      redirect: 'follow',
+    });
+  } catch {
+    throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
+  }
+
+  const contentType = upstream.headers.get('content-type') ?? '';
+  // Some publishers answer a challenge page with 200 and text/html. Treating
+  // that as "no picture" keeps a bot wall out of the article layout.
+  if (!upstream.ok || !contentType.startsWith('image/')) {
+    throw new AppError(404, 'not_found', 'News image unavailable');
+  }
+
+  const bytes = Buffer.from(await upstream.arrayBuffer());
+  if (bytes.byteLength > 5 * 1024 * 1024) {
+    throw new AppError(413, 'too_large', 'News image is too large');
+  }
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.status(200).send(bytes);
+};
+
+/**
+ * POST /news/:id/save — an idempotent bookmark.
+ *
+ * The save lives on the account rather than the device, so an item kept on one
+ * phone is still there after signing in on another.
+ */
+export const saveNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+  const newsId = String(req.params.id);
+
+  const item = await prisma.newsItem.findUnique({
+    where: { id: newsId },
+    select: { status: true },
+  });
+  // The item may have been archived after the farmer opened it. Refusing is
+  // clearer than a saved row that no longer has a page behind it.
+  if (!item || item.status !== 'PUBLISHED') {
+    throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
+  }
+
+  await prisma.newsSave.upsert({
+    where: { newsId_userId: { newsId, userId } },
+    create: { newsId, userId },
+    // Saving an already-saved item must not push it back to the top of the list.
+    update: {},
+  });
+
+  res.status(204).send();
+};
+
+/** DELETE /news/:id/save — idempotent, and silent for an item never saved. */
+export const unsaveNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+
+  await prisma.newsSave.deleteMany({ where: { newsId: String(req.params.id), userId } });
+
+  res.status(204).send();
+};
+
+/** GET /news/saved — the farmer's bookmarks, most recently saved first. */
+export const listSavedNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
+  // Filtered through the relation, so an item archived after it was saved drops
+  // out of the list instead of opening a page that 404s.
+  const where = { userId, news: { status: 'PUBLISHED' as const } };
+
+  const [saves, total] = await Promise.all([
+    prisma.newsSave.findMany({
+      where,
+      orderBy: { savedAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+      include: { news: true },
+    }),
+    prisma.newsSave.count({ where }),
+  ]);
+
+  const ids = saves.map((save) => save.newsId);
+  const reads = ids.length
+    ? await prisma.newsRead.findMany({
+        where: { userId, newsId: { in: ids } },
+        select: { newsId: true },
+      })
+    : [];
+  const readIds = new Set(reads.map((read) => read.newsId));
+
+  res.status(200).json({
+    success: true,
+    page,
+    total,
+    items: saves.map((save) => toWire(save.news, readIds.has(save.newsId), true)),
+  });
 };
 
 /**
