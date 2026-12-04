@@ -1,0 +1,512 @@
+import { Response } from 'express';
+import { AppError } from '../lib/errors';
+import prisma from '../config/db';
+import type { AuthRequest } from '../middleware/authMiddleware';
+import { env } from '../config/env';
+import {
+  MAUND_KG,
+  type AuctionWindow,
+  auctionWindowForWire,
+  closeAfterBid,
+  expiryFor,
+  roundRate,
+  sessionAt,
+} from '../lib/auction';
+import { avatarPublicUrl, uploadPublicImage } from '../services/storageService';
+import { ensureBiddable } from '../services/produceAuction';
+
+/**
+ * The produce market: farmers sell their harvest, vendors bid for it.
+ *
+ * The app's crop vocabulary is three crops (`CropType` on the device), so the
+ * server refuses anything else rather than creating a lot no screen can name.
+ * Quantity is sent and shown in maunds; kilograms are what is stored.
+ */
+
+const CROPS = ['rice', 'potato', 'tomato'] as const;
+type Crop = (typeof CROPS)[number];
+
+const MIN_MAUNDS = 0.25;
+const MAX_MAUNDS = 5_000;
+const MIN_RATE = 50;
+const MAX_RATE = 500_000;
+
+/**
+ * The session in progress. Outside 06:00–24:00 that is a closed window, unless a
+ * developer has forced the auction open on a non-production build to try the
+ * bidding path at night.
+ */
+function windowAt(now: Date): AuctionWindow {
+  const window = sessionAt(now);
+  if (window.open || env.NODE_ENV === 'production' || env.AUCTION_FORCE_OPEN !== '1') {
+    return window;
+  }
+  return {
+    open: true,
+    startsAt: now,
+    endsAt: new Date(now.getTime() + 3 * 60 * 60 * 1000),
+    nextOpenAt: null,
+  };
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function finite(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+type LotRow = Awaited<ReturnType<typeof findLot>>;
+
+function findLot(id: string) {
+  return prisma.cropLot.findUnique({
+    where: { id },
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+  });
+}
+
+function lotWire(lot: NonNullable<LotRow>, viewer: { farmerId: string | null; vendorId: string | null }) {
+  const liveBid = lot.currentBidPerMaund ?? null;
+  return {
+    id: lot.id,
+    crop: lot.crop,
+    title: lot.title,
+    description: lot.description,
+    district: lot.district,
+    quantity_maund: round2(lot.quantityKg / MAUND_KG),
+    quantity_kg: round2(lot.quantityKg),
+    asking_price_per_maund: roundRate(lot.askingPricePerMaund),
+    image_url: avatarPublicUrl(lot.imageUrl),
+    status: lot.status,
+    expires_at: lot.expiresAt.toISOString(),
+    created_at: lot.createdAt.toISOString(),
+    current_bid_per_maund: liveBid == null ? null : roundRate(liveBid),
+    bid_closes_at: lot.bidClosesAt ? lot.bidClosesAt.toISOString() : null,
+    bids_count: lot._count.bids,
+    farmer_name: lot.farmer.user.name,
+    is_mine: viewer.farmerId != null && viewer.farmerId === lot.farmerId,
+    winning: viewer.vendorId != null && lot.currentBidderId === viewer.vendorId,
+    sold_price_per_maund: lot.soldPricePerMaund == null ? null : roundRate(lot.soldPricePerMaund),
+    sold_at: lot.soldAt ? lot.soldAt.toISOString() : null,
+    buyer_name: lot.sale?.vendor.user.name ?? null,
+    farmer_phone: lot.sale ? lot.farmer.user.mobileNumber : null,
+    buyer_phone: lot.sale ? lot.sale.vendor.user.mobileNumber : null,
+  };
+}
+
+async function viewerProfiles(req: AuthRequest): Promise<{ farmerId: string | null; vendorId: string | null }> {
+  const userId = req.user!.id;
+  const [farmer, vendor] = await Promise.all([
+    prisma.farmer.findUnique({ where: { userId }, select: { id: true } }),
+    prisma.vendor.findUnique({ where: { userId }, select: { id: true } }),
+  ]);
+  return { farmerId: farmer?.id ?? null, vendorId: vendor?.id ?? null };
+}
+
+/** GET /api/produce/auction — the session and every lot still in it. */
+export async function getAuction(req: AuthRequest, res: Response): Promise<void> {
+  const now = new Date();
+  const window = windowAt(now);
+  const viewer = await viewerProfiles(req);
+
+  // Least time left first: the lot about to expire is the one a buyer should
+  // decide on first. Newest breaks a tie, so a just-listed lot is not buried.
+  const lots = await prisma.cropLot.findMany({
+    where: { status: 'ACTIVE', expiresAt: { gt: now } },
+    orderBy: [{ expiresAt: 'asc' }, { createdAt: 'desc' }],
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+    take: 100,
+  });
+
+  res.json({
+    success: true,
+    server_time: now.toISOString(),
+    auction: auctionWindowForWire(window),
+    lots: lots.map((lot) => lotWire(lot, viewer)),
+  });
+}
+
+/** GET /api/produce/lots — the farmer's own listings, whatever their status. */
+export async function getMyLots(req: AuthRequest, res: Response): Promise<void> {
+  const viewer = await viewerProfiles(req);
+  if (!viewer.farmerId) {
+    throw new AppError(403, 'forbidden', 'Only farmers can list crops');
+  }
+
+  const lots = await prisma.cropLot.findMany({
+    where: { farmerId: viewer.farmerId },
+    orderBy: [{ createdAt: 'desc' }],
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+    take: 100,
+  });
+
+  res.json({
+    success: true,
+    auction: auctionWindowForWire(windowAt(new Date())),
+    lots: lots.map((lot) => lotWire(lot, viewer)),
+  });
+}
+
+/** POST /api/produce/lots */
+export async function createLot(req: AuthRequest, res: Response): Promise<void> {
+  const farmer = await prisma.farmer.findUnique({ where: { userId: req.user!.id } });
+  if (!farmer) {
+    throw new AppError(403, 'forbidden', 'Only farmers can list crops', undefined, 'শুধু কৃষক তাঁর ফসল নিলামে দিতে পারেন।');
+  }
+
+  const crop = text(req.body?.crop).toLowerCase() as Crop;
+  if (!CROPS.includes(crop)) {
+    throw new AppError(400, 'validation_error', 'Unknown crop', undefined, 'ফসলের ধরন সঠিক নয়।');
+  }
+
+  const title = text(req.body?.title);
+  if (title.length < 3 || title.length > 160) {
+    throw new AppError(400, 'validation_error', 'Title must be 3–160 characters', undefined, 'ফসলের নাম ৩ থেকে ১৬০ অক্ষরের মধ্যে দিন।');
+  }
+
+  const maunds = finite(req.body?.quantity_maund);
+  if (maunds == null || maunds < MIN_MAUNDS || maunds > MAX_MAUNDS) {
+    throw new AppError(400, 'validation_error', 'Quantity must be in maunds', undefined, 'পরিমাণ মণে দিন (কমপক্ষে ০.২৫ মণ)।');
+  }
+
+  const rate = finite(req.body?.asking_price_per_maund);
+  if (rate == null || rate < MIN_RATE || rate > MAX_RATE) {
+    throw new AppError(400, 'validation_error', 'Asking price must be per maund', undefined, 'প্রতি মণের দাম সঠিকভাবে দিন।');
+  }
+
+  const district = text(req.body?.district);
+  if (district.length < 2 || district.length > 120) {
+    throw new AppError(400, 'validation_error', 'District is required', undefined, 'জেলা লিখুন।');
+  }
+
+  const description = text(req.body?.description);
+  if (description.length > 800) {
+    throw new AppError(400, 'validation_error', 'Description is too long', undefined, 'বিবরণ ৮০০ অক্ষরের বেশি হতে পারে না।');
+  }
+
+  const now = new Date();
+  const lot = await prisma.cropLot.create({
+    data: {
+      farmerId: farmer.id,
+      crop,
+      title,
+      description: description || null,
+      quantityKg: maunds * MAUND_KG,
+      askingPricePerMaund: roundRate(rate),
+      district,
+      expiresAt: expiryFor(now),
+    },
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+  });
+
+  res.status(201).json({
+    success: true,
+    message: 'Listing added to the next auction',
+    messageBn: 'ফসলটি নিলামে যোগ হয়েছে।',
+    lot: lotWire(lot, { farmerId: farmer.id, vendorId: null }),
+  });
+}
+
+/** PUT /api/produce/lots/:id — only while nobody has bid on it. */
+export async function updateLot(req: AuthRequest, res: Response): Promise<void> {
+  const farmer = await prisma.farmer.findUnique({ where: { userId: req.user!.id } });
+  const existing = await prisma.cropLot.findUnique({ where: { id: String(req.params.id) } });
+  if (!farmer || !existing || existing.farmerId !== farmer.id) {
+    throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
+  }
+  if (existing.status !== 'ACTIVE') {
+    throw new AppError(409, 'lot_closed', 'A closed lot cannot be edited', undefined, 'নিলাম শেষ হওয়া ফসল বদলানো যায় না।');
+  }
+  if (existing.currentBidderId) {
+    throw new AppError(409, 'lot_has_bids', 'A lot with bids cannot be edited', undefined, 'কেউ দাম দেওয়ার পরে ফসলের তথ্য বদলানো যায় না।');
+  }
+
+  const data: Record<string, unknown> = {};
+
+  if (req.body?.title !== undefined) {
+    const title = text(req.body.title);
+    if (title.length < 3 || title.length > 160) {
+      throw new AppError(400, 'validation_error', 'Title must be 3–160 characters', undefined, 'ফসলের নাম ৩ থেকে ১৬০ অক্ষরের মধ্যে দিন।');
+    }
+    data.title = title;
+  }
+  if (req.body?.description !== undefined) {
+    const description = text(req.body.description);
+    if (description.length > 800) {
+      throw new AppError(400, 'validation_error', 'Description is too long', undefined, 'বিবরণ ৮০০ অক্ষরের বেশি হতে পারে না।');
+    }
+    data.description = description || null;
+  }
+  if (req.body?.quantity_maund !== undefined) {
+    const maunds = finite(req.body.quantity_maund);
+    if (maunds == null || maunds < MIN_MAUNDS || maunds > MAX_MAUNDS) {
+      throw new AppError(400, 'validation_error', 'Quantity must be in maunds', undefined, 'পরিমাণ মণে দিন (কমপক্ষে ০.২৫ মণ)।');
+    }
+    data.quantityKg = maunds * MAUND_KG;
+  }
+  if (req.body?.asking_price_per_maund !== undefined) {
+    const rate = finite(req.body.asking_price_per_maund);
+    if (rate == null || rate < MIN_RATE || rate > MAX_RATE) {
+      throw new AppError(400, 'validation_error', 'Asking price must be per maund', undefined, 'প্রতি মণের দাম সঠিকভাবে দিন।');
+    }
+    data.askingPricePerMaund = roundRate(rate);
+  }
+  if (req.body?.district !== undefined) {
+    const district = text(req.body.district);
+    if (district.length < 2 || district.length > 120) {
+      throw new AppError(400, 'validation_error', 'District is required', undefined, 'জেলা লিখুন।');
+    }
+    data.district = district;
+  }
+
+  const lot = await prisma.cropLot.update({
+    where: { id: existing.id },
+    data,
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+  });
+
+  res.json({ success: true, lot: lotWire(lot, { farmerId: farmer.id, vendorId: null }) });
+}
+
+/** DELETE /api/produce/lots/:id — withdraw before it is sold or bid on. */
+export async function withdrawLot(req: AuthRequest, res: Response): Promise<void> {
+  const farmer = await prisma.farmer.findUnique({ where: { userId: req.user!.id } });
+  const existing = await prisma.cropLot.findUnique({ where: { id: String(req.params.id) } });
+  if (!farmer || !existing || existing.farmerId !== farmer.id) {
+    throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
+  }
+  if (existing.status !== 'ACTIVE') {
+    throw new AppError(409, 'lot_closed', 'Only a live lot can be withdrawn', undefined, 'শুধু চলমান নিলামের ফসল ফেরানো যায়।');
+  }
+  if (existing.currentBidderId) {
+    throw new AppError(
+      409,
+      'lot_has_bids',
+      'A lot with a live bid cannot be withdrawn',
+      undefined,
+      'কেউ দাম দেওয়ার পরে ফসল নিলাম থেকে ফেরানো যায় না।',
+    );
+  }
+
+  await prisma.cropLot.update({ where: { id: existing.id }, data: { status: 'WITHDRAWN' } });
+  res.json({ success: true, messageBn: 'ফসলটি নিলাম থেকে সরানো হয়েছে।' });
+}
+
+/** POST /api/produce/lots/:id/image — one cover photo, replaced on re-upload. */
+export async function uploadLotImage(req: AuthRequest, res: Response): Promise<void> {
+  const farmer = await prisma.farmer.findUnique({ where: { userId: req.user!.id } });
+  const lot = await prisma.cropLot.findUnique({ where: { id: String(req.params.id) } });
+  if (!farmer || !lot || lot.farmerId !== farmer.id) {
+    throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
+  }
+  if (lot.status !== 'ACTIVE') {
+    throw new AppError(409, 'lot_closed', 'A closed lot cannot take a photo', undefined, 'নিলাম শেষ হওয়া ফসলের ছবি বদলানো যায় না।');
+  }
+
+  const file = (req as AuthRequest & { file?: { buffer: Buffer; mimetype: string; size: number } }).file;
+  if (!file) {
+    throw new AppError(400, 'validation_error', 'Image is required', undefined, 'ছবি দিন।');
+  }
+  if (file.size === 0) {
+    throw new AppError(400, 'validation_error', 'Image is empty', undefined, 'ছবিটি খালি।');
+  }
+
+  const uploaded = await uploadPublicImage(file.buffer, file.mimetype, `lot${lot.id}`, { folder: 'produce' });
+  await prisma.cropLot.update({ where: { id: lot.id }, data: { imageUrl: uploaded.storedRef } });
+
+  res.json({
+    success: true,
+    image_url: avatarPublicUrl(uploaded.storedRef),
+    messageBn: 'ছবি যোগ হয়েছে।',
+  });
+}
+
+/**
+ * POST /api/produce/lots/:id/bids
+ *
+ * A bid only has to beat the current price and the farmer's asking price. The
+ * 60-second window restarts on every accepted bid, so a lot is sold a minute
+ * after the last person to raise, not at a fixed deadline.
+ */
+export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
+  const vendor = await prisma.vendor.findUnique({
+    where: { userId: req.user!.id },
+    include: { user: { select: { name: true } } },
+  });
+  if (!vendor) {
+    throw new AppError(403, 'forbidden', 'Only vendors can bid', undefined, 'শুধু বিক্রেতা (দোকান) নিলামে দাম দিতে পারেন।');
+  }
+  if (vendor.verificationStatus !== 'VERIFIED') {
+    throw new AppError(
+      403,
+      'vendor_unverified',
+      'Your shop is not verified yet',
+      undefined,
+      'আপনার দোকান এখনো যাচাই হয়নি। যাচাইয়ের পরে নিলামে দাম দিতে পারবেন।',
+    );
+  }
+
+  const window = windowAt(new Date());
+  if (!window.open) {
+    throw new AppError(
+      409,
+      'auction_closed',
+      'The auction is closed',
+      { next_open_at: window.nextOpenAt?.toISOString() ?? null },
+      'নিলাম এখন বন্ধ। সকাল ৬টায় আবার শুরু হবে।',
+    );
+  }
+
+  const amount = finite(req.body?.amount_per_maund);
+  if (amount == null || amount < MIN_RATE || amount > MAX_RATE) {
+    throw new AppError(400, 'validation_error', 'Bid must be per maund', undefined, 'দাম প্রতি মণে সঠিকভাবে দিন।');
+  }
+  const bid = roundRate(amount);
+
+  const lot = await prisma.cropLot.findUnique({ where: { id: String(req.params.id) } });
+  if (!lot) {
+    throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
+  }
+  const now = new Date();
+  ensureBiddable(lot, now);
+
+  if (bid < lot.askingPricePerMaund) {
+    throw new AppError(
+      409,
+      'bid_too_low',
+      'Bid is below the asking price',
+      { asking_price_per_maund: roundRate(lot.askingPricePerMaund) },
+      'কৃষকের চাওয়া দামের চেয়ে কম দাম দেওয়া যাবে না।',
+    );
+  }
+  if (lot.currentBidPerMaund != null && bid <= lot.currentBidPerMaund) {
+    throw new AppError(
+      409,
+      'bid_too_low',
+      'Bid must be higher than the current bid',
+      { current_bid_per_maund: roundRate(lot.currentBidPerMaund) },
+      'বর্তমান দামের চেয়ে বেশি দিতে হবে।',
+    );
+  }
+
+  const closesAt = closeAfterBid(now);
+  // Conditional on the price this bidder saw: a second vendor bidding at the
+  // same instant matches zero rows and is told to look at the new price.
+  const claimed = await prisma.cropLot.updateMany({
+    where: {
+      id: lot.id,
+      status: 'ACTIVE',
+      expiresAt: { gt: now },
+      ...(lot.currentBidPerMaund == null
+        ? { currentBidPerMaund: null }
+        : { currentBidPerMaund: lot.currentBidPerMaund }),
+    },
+    data: {
+      currentBidPerMaund: bid,
+      currentBidderId: vendor.id,
+      bidClosesAt: closesAt,
+    },
+  });
+
+  if (claimed.count === 0) {
+    throw new AppError(
+      409,
+      'bid_outbid',
+      'Another bid arrived first',
+      undefined,
+      'আরেকজন আগেই দাম বাড়িয়েছেন। নতুন দাম দেখে আবার চেষ্টা করুন।',
+    );
+  }
+
+  await prisma.cropBid.create({
+    data: { lotId: lot.id, vendorId: vendor.id, amountPerMaund: bid },
+  });
+
+  res.status(201).json({
+    success: true,
+    messageBn: 'আপনার দাম এখন সবার উপরে।',
+    current_bid_per_maund: bid,
+    bid_closes_at: closesAt.toISOString(),
+    closing_in_seconds: 60,
+    winning: true,
+  });
+}
+
+/** GET /api/produce/sales — what a vendor bought, or what a farmer sold. */
+export async function getSales(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.user!.id;
+  const isFarmer = req.user!.role === 'FARMER';
+
+  const sales = await prisma.cropSale.findMany({
+    where: isFarmer ? { farmer: { userId } } : { vendor: { userId } },
+    orderBy: { createdAt: 'desc' },
+    include: {
+      lot: { select: { crop: true, title: true, district: true, imageUrl: true } },
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      vendor: { include: { user: { select: { name: true, mobileNumber: true } } } },
+    },
+    take: 100,
+  });
+
+  res.json({
+    success: true,
+    sales: sales.map((sale) => ({
+      id: sale.id,
+      lot_id: sale.lotId,
+      crop: sale.lot.crop,
+      title: sale.lot.title,
+      district: sale.lot.district,
+      image_url: avatarPublicUrl(sale.lot.imageUrl),
+      quantity_maund: round2(sale.quantityKg / MAUND_KG),
+      rate_per_maund: roundRate(sale.ratePerMaund),
+      total: sale.total,
+      status: sale.status,
+      created_at: sale.createdAt.toISOString(),
+      farmer_name: sale.farmer.user.name,
+      farmer_phone: sale.farmer.user.mobileNumber,
+      vendor_name: sale.vendor.user.name,
+      vendor_phone: sale.vendor.user.mobileNumber,
+      i_am: isFarmer ? 'farmer' : 'vendor',
+    })),
+  });
+}
+
+/** DELETE /api/produce/admin/lots/:id — an admin pulls a lot with a reason. */
+export async function adminRemoveLot(req: AuthRequest, res: Response): Promise<void> {
+  const lot = await prisma.cropLot.findUnique({ where: { id: String(req.params.id) } });
+  if (!lot) {
+    throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
+  }
+  if (lot.status !== 'ACTIVE') {
+    throw new AppError(409, 'lot_closed', 'Only a live lot can be removed', undefined, 'শুধু চলমান নিলামের ফসল সরানো যায়।');
+  }
+
+  await prisma.cropLot.update({ where: { id: lot.id }, data: { status: 'WITHDRAWN' } });
+  res.json({ success: true, messageBn: 'ফসলটি নিলাম থেকে সরানো হয়েছে।' });
+}

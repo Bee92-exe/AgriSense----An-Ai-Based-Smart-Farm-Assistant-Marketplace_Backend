@@ -457,11 +457,11 @@ export interface AvatarUploadResult {
  * path that nothing serves would look successful and leave every account on its
  * initials.
  */
-export async function uploadAvatarImage(
+export async function uploadPublicImage(
   bytes: Buffer,
   mimeType: string,
-  userId: string,
-  options: { dir?: string } = {},
+  ownerKey: string,
+  options: { dir?: string; folder?: string } = {},
 ): Promise<AvatarUploadResult> {
   if (bytes.length === 0) {
     throw new AppError(400, 'validation_error', 'Uploaded image is empty', undefined, 'ছবিটি খালি।');
@@ -469,7 +469,7 @@ export async function uploadAvatarImage(
 
   const mime = sniffImageMime(bytes, `avatar${extensionFor(mimeType)}`, mimeType);
   const ext = extensionFor(mime);
-  const owner = userId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 32) || 'user';
+  const owner = ownerKey.replace(/[^a-zA-Z0-9]/g, '').slice(0, 32) || 'user';
   const filename = `${owner}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}${ext}`;
 
   const supabaseUrl = clean(env.SUPABASE_URL);
@@ -497,7 +497,7 @@ export async function uploadAvatarImage(
   }
 
   const bucket = await ensureAvatarBucket(supabaseUrl, serviceKey);
-  const objectPath = `avatars/${filename}`;
+  const objectPath = `${options.folder ?? 'avatars'}/${filename}`;
   const encodedObject = objectPath.split('/').map(encodeURIComponent).join('/');
   const response = await fetch(
     `${supabaseUrl}/storage/v1/object/${encodeURIComponent(bucket)}/${encodedObject}`,
@@ -532,6 +532,9 @@ export async function uploadAvatarImage(
     filename,
   };
 }
+
+/** A profile photo is the common case; the same bucket stores crop photos. */
+export const uploadAvatarImage = uploadPublicImage;
 
 /** Best-effort removal of the photo an account is replacing. */
 export async function deleteAvatarImage(

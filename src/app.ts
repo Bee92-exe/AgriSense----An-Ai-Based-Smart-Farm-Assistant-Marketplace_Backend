@@ -21,6 +21,7 @@ import newsRoutes from './routes/newsRoutes';
 import { orderRouter, vendorRatingRouter } from './routes/orderRoutes';
 import weatherRoutes from './routes/weatherRoutes';
 import { calendarRouter, cropRouter, metaRouter } from './routes/cropRoutes';
+import produceRoutes from './routes/produceRoutes';
 
 const app = express();
 
@@ -131,6 +132,7 @@ app.use('/api/news', newsRoutes);
 app.use('/api/weather', weatherRoutes);
 app.use('/api/meta', metaRouter);
 app.use('/api/crops', cropRouter);
+app.use('/api/produce', produceRoutes);
 // The app calls the calendar at the top level (`GET /calendar?crop=`).
 app.use('/api/calendar', calendarRouter);
 

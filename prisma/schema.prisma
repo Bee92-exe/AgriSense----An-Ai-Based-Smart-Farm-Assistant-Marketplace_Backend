@@ -2,14 +2,14 @@
 // learn more about it in the docs: https://pris.ly/d/prisma-schema
 
 generator client {
-  provider = "prisma-client"
+  provider            = "prisma-client"
   // Prisma 7 generates into the project instead of node_modules and ships a
   // Rust-free client, so binaryTargets no longer applies: there is no query
   // engine binary to pick per platform.
-  output   = "../src/generated/prisma"
+  output              = "../src/generated/prisma"
   // The API is CommonJS ("type": "commonjs", tsc emits CJS). The generator
   // defaults to ESM and emits `import.meta`, which cannot compile to CJS.
-  moduleFormat = "cjs"
+  moduleFormat        = "cjs"
   // Generated files are `.ts`, but the default is to import them as `./x.js`.
   // tsc rewrites that on emit, ts-node does not — `npm run dev` and `npm run
   // seed` would fail with "Cannot find module './internal/class.js'". Empty
@@ -87,25 +87,25 @@ enum NewsStatus {
 // ------------------------------------------
 
 model User {
-  id                  String     @id @default(uuid()) @db.Uuid
-  name                String     @db.VarChar(120)
-  mobileNumber        String     @unique @db.VarChar(16)
-  passwordHash        String     @db.VarChar(255)
-  role                Role       @default(FARMER)
-  status              UserStatus @default(ACTIVE)
-  location            String?    @db.VarChar(120)
-  avatarUrl           String?    @db.Text
+  id                  String      @id @default(uuid()) @db.Uuid
+  name                String      @db.VarChar(120)
+  mobileNumber        String      @unique @db.VarChar(16)
+  passwordHash        String      @db.VarChar(255)
+  role                Role        @default(FARMER)
+  status              UserStatus  @default(ACTIVE)
+  location            String?     @db.VarChar(120)
+  avatarUrl           String?     @db.Text
   /// Female by default: the voice this app has always promised, and the one
   /// every existing row would have been hearing anyway. A default of MALE would
   /// silently change the voice of every current user on deploy.
   voiceGender         VoiceGender @default(FEMALE)
-  tokenVersion        Int        @default(0)
-  failedLoginAttempts Int        @default(0)
+  tokenVersion        Int         @default(0)
+  failedLoginAttempts Int         @default(0)
   lockedUntil         DateTime?
   lastLoginAt         DateTime?
   passwordChangedAt   DateTime?
-  createdAt           DateTime   @default(now())
-  updatedAt           DateTime   @updatedAt
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
 
   // Relations
   farmerProfile       Farmer?
@@ -121,13 +121,13 @@ model User {
   newsReads           NewsRead[]           @relation("NewsReader")
 
   // Community surfaces (expert articles, questions, consultations)
-  articleLikes        ArticleLike[]        @relation("ArticleLikes")
-  articleSaves        ArticleSave[]        @relation("ArticleSaves")
-  articleRatings      ArticleRating[]      @relation("ArticleRatings")
-  articleComments     ArticleComment[]     @relation("ArticleComments")
-  askedQuestions      ExpertQuestion[]     @relation("FarmerQuestions")
-  consultations       ConsultationBooking[] @relation("FarmerBookings")
-  vendorNotes         VendorCustomerNote[] @relation("VendorCustomerNotes")
+  articleLikes    ArticleLike[]         @relation("ArticleLikes")
+  articleSaves    ArticleSave[]         @relation("ArticleSaves")
+  articleRatings  ArticleRating[]       @relation("ArticleRatings")
+  articleComments ArticleComment[]      @relation("ArticleComments")
+  askedQuestions  ExpertQuestion[]      @relation("FarmerQuestions")
+  consultations   ConsultationBooking[] @relation("FarmerBookings")
+  vendorNotes     VendorCustomerNote[]  @relation("VendorCustomerNotes")
 
   @@index([role])
   @@index([status])
@@ -139,31 +139,39 @@ model Farmer {
   cropPreferences String? @db.Text
   landSize        Float?
 
-  userId          String  @unique @db.Uuid
-  user            User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String @unique @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// Harvest being sold through the produce auction (farmers are sellers too).
+  cropLots  CropLot[]
+  cropSales CropSale[]
 }
 
 model Vendor {
-  id                 String    @id @default(uuid()) @db.Uuid
-  shopName           String    @db.VarChar(160)
-  verificationStatus String    @default("PENDING") @db.VarChar(20)
-  businessLicense    String?   @db.VarChar(160)
+  id                 String  @id @default(uuid()) @db.Uuid
+  shopName           String  @db.VarChar(160)
+  verificationStatus String  @default("PENDING") @db.VarChar(20)
+  businessLicense    String? @db.VarChar(160)
 
-  userId             String    @unique @db.Uuid
-  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  products           Product[]
-  orders             Order[]
+  userId   String    @unique @db.Uuid
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  products Product[]
+  orders   Order[]
 
   /// Aggregate of `VendorRating`, recomputed on every new rating.
-  rating             Float     @default(0)
-  ratingCount        Int       @default(0)
-  ratings            VendorRating[]
+  rating      Float          @default(0)
+  ratingCount Int            @default(0)
+  ratings     VendorRating[]
 
   /// The shop's own bookkeeping: notes about buyers, the payout ledger and the
   /// storefront visit counter the business screen reports.
-  customerNotes      VendorCustomerNote[]
-  payouts            VendorPayout[]
-  visits             VendorVisit[]
+  customerNotes VendorCustomerNote[]
+  payouts       VendorPayout[]
+  visits        VendorVisit[]
+
+  /// Buying at the produce auction.
+  cropBids      CropBid[]
+  cropPurchases CropSale[]
 }
 
 model Expert {
@@ -172,8 +180,8 @@ model Expert {
   certification  String? @db.VarChar(160)
   verified       Boolean @default(false)
 
-  userId         String  @unique @db.Uuid
-  user           User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String @unique @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   reviewedDiagnoses Diagnosis[]     @relation("ExpertReviews")
   knowledgeBase     KnowledgeBase[]
@@ -181,10 +189,10 @@ model Expert {
   /// The expert's public writing, their queue of farmer questions, the
   /// consultations they sell and the colleagues they have connected with.
   articles          ExpertArticle[]
-  questions         ExpertQuestion[]     @relation("ExpertAnswers")
+  questions         ExpertQuestion[]       @relation("ExpertAnswers")
   plans             ConsultationPlan[]
-  peers             ExpertPeer[]         @relation("ExpertPeerOwner")
-  peerOf            ExpertPeer[]         @relation("ExpertPeerTarget")
+  peers             ExpertPeer[]           @relation("ExpertPeerOwner")
+  peerOf            ExpertPeer[]           @relation("ExpertPeerTarget")
   sourceSuggestions NewsSourceSuggestion[]
 }
 
@@ -250,12 +258,12 @@ model Diagnosis {
   timestamp         DateTime @default(now())
   clientUuid        String?  @unique @db.Uuid
 
-  expertReview      String?  @db.Text
-  expertId          String?  @db.Uuid
-  expert            Expert?  @relation("ExpertReviews", fields: [expertId], references: [id])
+  expertReview String? @db.Text
+  expertId     String? @db.Uuid
+  expert       Expert? @relation("ExpertReviews", fields: [expertId], references: [id])
 
-  userId            String   @db.Uuid
-  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([expertId])
@@ -278,8 +286,8 @@ model Product {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  vendorId    String   @db.Uuid
-  vendor      Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  vendorId String @db.Uuid
+  vendor   Vendor @relation(fields: [vendorId], references: [id], onDelete: Cascade)
 
   orderDetails OrderDetail[]
 
@@ -288,7 +296,7 @@ model Product {
 }
 
 model Order {
-  id              String   @id @default(uuid()) @db.Uuid
+  id String @id @default(uuid()) @db.Uuid
 
   /// Nullable so the column can be added to an existing table; the API always
   /// writes one and falls back to a derived number for older rows.
@@ -300,21 +308,21 @@ model Order {
   deliveryAddress String   @db.Text
 
   /// touch | voice (FR-19 `placed_via`).
-  placedVia       String   @default("touch") @db.VarChar(10)
-  note            String?  @db.Text
+  placedVia String  @default("touch") @db.VarChar(10)
+  note      String? @db.Text
 
   /// Idempotency key from the app; a retry returns the original order.
-  clientUuid      String?  @unique @db.Uuid
+  clientUuid String? @unique @db.Uuid
 
-  userId          String   @db.Uuid
-  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   /// A basket is single-vendor, so the order itself belongs to one vendor.
-  vendorId        String?  @db.Uuid
-  vendor          Vendor?  @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  vendorId String? @db.Uuid
+  vendor   Vendor? @relation(fields: [vendorId], references: [id], onDelete: SetNull)
 
-  details         OrderDetail[]
-  events          OrderEvent[]
+  details OrderDetail[]
+  events  OrderEvent[]
 
   @@index([userId])
   @@index([vendorId])
@@ -347,14 +355,14 @@ model VendorRating {
 }
 
 model OrderDetail {
-  orderId   String  @db.Uuid
-  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId String @db.Uuid
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
   productId String  @db.Uuid
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
 
-  quantity  Int
-  subtotal  Float
+  quantity Int
+  subtotal Float
 
   @@id([orderId, productId])
   @@index([productId])
@@ -383,8 +391,8 @@ model KnowledgeBase {
   cropType          String   @db.VarChar(80)
   updatedAt         DateTime @updatedAt
 
-  expertId          String   @db.Uuid
-  expert            Expert   @relation(fields: [expertId], references: [id])
+  expertId String @db.Uuid
+  expert   Expert @relation(fields: [expertId], references: [id])
 
   @@index([expertId])
 }
@@ -397,8 +405,8 @@ model Feedback {
   targetId   String?  @db.Uuid // Reference ID if applicable
   createdAt  DateTime @default(now())
 
-  userId     String   @db.Uuid
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
 }
@@ -429,15 +437,15 @@ model NewsItem {
   status            NewsStatus   @default(DRAFT)
 
   /// Feed GUID/link, so re-running the ingest cannot duplicate an item.
-  externalId        String?      @unique @db.VarChar(300)
+  externalId String? @unique @db.VarChar(300)
 
-  publishedAt       DateTime?
-  createdAt         DateTime     @default(now())
-  updatedAt         DateTime     @updatedAt
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
-  authorId          String?      @db.Uuid
-  author            User?        @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
-  reads             NewsRead[]
+  authorId String?    @db.Uuid
+  author   User?      @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  reads    NewsRead[]
 
   @@index([status, publishedAt])
   @@index([category])
@@ -464,16 +472,16 @@ model NewsRead {
 /// Source-grounded advisory chunks. The embedding is managed by raw SQL
 /// because Prisma does not yet model pgvector columns as insertable fields.
 model KnowledgeChunk {
-  id        String                 @id @default(uuid()) @db.Uuid
-  chunkId   String                 @unique @map("chunk_id") @db.VarChar(100)
-  crop      String                 @db.VarChar(80)
-  disease   String                 @db.VarChar(160)
-  diseaseId String?                @map("disease_id") @db.VarChar(80)
-  diseaseBn String                 @map("disease_bn") @db.VarChar(160)
-  content   String                 @db.Text
+  id        String                      @id @default(uuid()) @db.Uuid
+  chunkId   String                      @unique @map("chunk_id") @db.VarChar(100)
+  crop      String                      @db.VarChar(80)
+  disease   String                      @db.VarChar(160)
+  diseaseId String?                     @map("disease_id") @db.VarChar(80)
+  diseaseBn String                      @map("disease_bn") @db.VarChar(160)
+  content   String                      @db.Text
   metadata  Json?
   embedding Unsupported("vector(768)")?
-  createdAt DateTime               @default(now()) @map("created_at")
+  createdAt DateTime                    @default(now()) @map("created_at")
 
   @@index([diseaseId])
   @@index([crop])
@@ -551,13 +559,13 @@ model ExpertArticle {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  expertId    String   @db.Uuid
-  expert      Expert   @relation(fields: [expertId], references: [id], onDelete: Cascade)
+  expertId String @db.Uuid
+  expert   Expert @relation(fields: [expertId], references: [id], onDelete: Cascade)
 
-  likes       ArticleLike[]
-  saves       ArticleSave[]
-  ratings     ArticleRating[]
-  comments    ArticleComment[]
+  likes    ArticleLike[]
+  saves    ArticleSave[]
+  ratings  ArticleRating[]
+  comments ArticleComment[]
 
   @@index([status, publishedAt])
   @@index([crop])
@@ -616,20 +624,20 @@ model ArticleComment {
 /// A farmer asking a person, not an article. `expertId` stays null until an
 /// expert answers, which is also what makes the queue shared.
 model ExpertQuestion {
-  id          String    @id @default(uuid()) @db.Uuid
-  farmerId    String    @db.Uuid
-  farmer      User      @relation("FarmerQuestions", fields: [farmerId], references: [id], onDelete: Cascade)
-  expertId    String?   @db.Uuid
-  expert      Expert?   @relation("ExpertAnswers", fields: [expertId], references: [id], onDelete: SetNull)
-  crop        String    @db.VarChar(40)
-  question    String    @db.Text
+  id         String    @id @default(uuid()) @db.Uuid
+  farmerId   String    @db.Uuid
+  farmer     User      @relation("FarmerQuestions", fields: [farmerId], references: [id], onDelete: Cascade)
+  expertId   String?   @db.Uuid
+  expert     Expert?   @relation("ExpertAnswers", fields: [expertId], references: [id], onDelete: SetNull)
+  crop       String    @db.VarChar(40)
+  question   String    @db.Text
   /// `message | call | video` — how the farmer wants the answer.
-  mode        String    @default("message") @db.VarChar(20)
-  urgent      Boolean   @default(false)
-  status      String    @default("OPEN") @db.VarChar(20) // OPEN | ANSWERED
-  reply       String?   @db.Text
-  answeredAt  DateTime?
-  createdAt   DateTime  @default(now())
+  mode       String    @default("message") @db.VarChar(20)
+  urgent     Boolean   @default(false)
+  status     String    @default("OPEN") @db.VarChar(20) // OPEN | ANSWERED
+  reply      String?   @db.Text
+  answeredAt DateTime?
+  createdAt  DateTime  @default(now())
 
   @@index([status, createdAt])
   @@index([expertId])
@@ -649,24 +657,24 @@ model ConsultationPlan {
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
-  bookings  ConsultationBooking[]
+  bookings ConsultationBooking[]
 
   @@index([expertId])
 }
 
 model ConsultationBooking {
-  id        String   @id @default(uuid()) @db.Uuid
-  planId    String   @db.Uuid
+  id        String           @id @default(uuid()) @db.Uuid
+  planId    String           @db.Uuid
   plan      ConsultationPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
-  farmerId  String   @db.Uuid
-  farmer    User     @relation("FarmerBookings", fields: [farmerId], references: [id], onDelete: Cascade)
-  topic     String   @db.VarChar(200)
+  farmerId  String           @db.Uuid
+  farmer    User             @relation("FarmerBookings", fields: [farmerId], references: [id], onDelete: Cascade)
+  topic     String           @db.VarChar(200)
   /// `call | video | visit`
-  mode      String   @db.VarChar(20)
+  mode      String           @db.VarChar(20)
   at        DateTime
-  minutes   Int      @default(30)
-  status    String   @default("UPCOMING") @db.VarChar(20) // UPCOMING | DONE | CANCELLED
-  createdAt DateTime @default(now())
+  minutes   Int              @default(30)
+  status    String           @default("UPCOMING") @db.VarChar(20) // UPCOMING | DONE | CANCELLED
+  createdAt DateTime         @default(now())
 
   @@index([planId, at])
   @@index([farmerId])
@@ -698,4 +706,89 @@ model NewsSourceSuggestion {
 
   @@index([status])
   @@index([expertId])
+}
+
+/// A farmer's harvested crop, offered to vendors through the auction.
+///
+/// Quantity is stored in kilograms and the price in taka per maund (40 kg),
+/// because that is how both sides talk about it; the conversion happens in one
+/// helper so no screen has to remember the factor.
+model CropLot {
+  id String @id @default(uuid()) @db.Uuid
+
+  farmerId String @db.Uuid
+  farmer   Farmer @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+
+  /// Wire crop key (`rice`, `potato`, `tomato`), the same vocabulary the
+  /// diagnosis screens use.
+  crop                String  @db.VarChar(40)
+  title               String  @db.VarChar(160)
+  description         String? @db.Text
+  quantityKg          Float
+  askingPricePerMaund Float
+  district            String  @db.VarChar(120)
+  imageUrl            String? @db.Text
+
+  /// ACTIVE | SOLD | EXPIRED | WITHDRAWN
+  status String @default("ACTIVE") @db.VarChar(20)
+
+  /// Three days after listing. The auction shows the least time first.
+  expiresAt DateTime
+
+  currentBidPerMaund Float?
+  currentBidderId    String?   @db.Uuid
+  /// Set on every accepted bid: the lot closes 60 s after it.
+  bidClosesAt        DateTime?
+
+  soldAt            DateTime?
+  soldPricePerMaund Float?
+  buyerVendorId     String?   @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  bids CropBid[]
+  sale CropSale?
+
+  @@index([status, expiresAt])
+  @@index([farmerId])
+}
+
+/// One bid. The latest by `amountPerMaund` is the one that can win; the row is
+/// kept so the farmer and the vendor can see how the price moved.
+model CropBid {
+  id             String   @id @default(uuid()) @db.Uuid
+  lotId          String   @db.Uuid
+  lot            CropLot  @relation(fields: [lotId], references: [id], onDelete: Cascade)
+  vendorId       String   @db.Uuid
+  vendor         Vendor   @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  amountPerMaund Float
+  createdAt      DateTime @default(now())
+
+  @@index([lotId, createdAt])
+  @@index([vendorId])
+}
+
+/// A completed auction: the vendor bought the farmer's lot at the winning rate.
+/// Kept apart from `Order` because an order is a buyer's basket from one shop;
+/// here the farmer is the seller and the vendor is the buyer.
+model CropSale {
+  id    String  @id @default(uuid()) @db.Uuid
+  lotId String  @unique @db.Uuid
+  lot   CropLot @relation(fields: [lotId], references: [id], onDelete: Cascade)
+
+  farmerId String @db.Uuid
+  farmer   Farmer @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+  vendorId String @db.Uuid
+  vendor   Vendor @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+
+  quantityKg   Float
+  ratePerMaund Float
+  total        Float
+  /// CONFIRMED | COMPLETED | CANCELLED
+  status       String   @default("CONFIRMED") @db.VarChar(20)
+  createdAt    DateTime @default(now())
+
+  @@index([farmerId])
+  @@index([vendorId])
 }

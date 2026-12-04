@@ -55,6 +55,10 @@ const envSchema = z.object({
   /// people (a vendor's shop, an expert's answer), so they are served from a
   /// public object URL rather than a short-lived signed one.
   SUPABASE_AVATAR_BUCKET: z.string().min(1).default('avatars'),
+  /// Development only: keep the auction open outside 06:00–24:00 so the bidding
+  /// path can be exercised at any hour. Production ignores it, so a stray value
+  /// in a deployment's variables cannot suspend the schedule.
+  AUCTION_FORCE_OPEN: z.enum(['0', '1']).default('0'),
   WEATHER_API_KEY: z.string().optional(),
   WEATHER_CACHE_MINUTES: z.coerce.number().int().min(1).max(180).default(15),
   /// Comma-separated RSS URLs for the Krishi Barta ingest.
