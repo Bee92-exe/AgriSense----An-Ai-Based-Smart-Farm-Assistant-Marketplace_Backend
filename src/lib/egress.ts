@@ -35,7 +35,9 @@ BLOCKED.addSubnet('198.18.0.0', 15, 'ipv4');
 BLOCKED.addSubnet('224.0.0.0', 4, 'ipv4');
 BLOCKED.addSubnet('240.0.0.0', 4, 'ipv4');
 
-// IPv6: loopback, unique-local, link-local.
+// IPv6: unspecified, loopback, unique-local, link-local. `::` is not loopback,
+// but several stacks treat a connection to it as one.
+BLOCKED.addAddress('::', 'ipv6');
 BLOCKED.addAddress('::1', 'ipv6');
 BLOCKED.addSubnet('fc00::', 7, 'ipv6');
 BLOCKED.addSubnet('fe80::', 10, 'ipv6');

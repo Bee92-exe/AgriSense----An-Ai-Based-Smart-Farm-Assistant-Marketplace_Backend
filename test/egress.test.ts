@@ -14,7 +14,13 @@ describe('assertPublicHttpUrl', () => {
   });
 
   it('refuses loopback in every spelling', async () => {
-    for (const url of ['http://127.0.0.1/x', 'http://127.1.2.3/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]/']) {
+    for (const url of [
+      'http://127.0.0.1/x',
+      'http://127.1.2.3/',
+      'http://[::1]/',
+      'http://[::]/',
+      'http://[::ffff:127.0.0.1]/',
+    ]) {
       await expect(assertPublicHttpUrl(url)).rejects.toBeInstanceOf(EgressBlockedError);
     }
   });

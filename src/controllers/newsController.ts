@@ -229,6 +229,9 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
 
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
+      // Following a redirect without draining the body leaves the publisher's
+      // response streaming into a connection nobody reads.
+      await response.body?.cancel().catch(() => undefined);
       target = new URL(location, url).toString();
       continue;
     }
@@ -250,6 +253,8 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
 
   const declared = Number(upstream.headers.get('content-length') ?? 0);
   if (declared > MAX_BYTES) {
+    // Same reason: refuse without downloading the thing we just refused.
+    await upstream.body?.cancel().catch(() => undefined);
     throw new AppError(413, 'too_large', 'News image is too large');
   }
 
