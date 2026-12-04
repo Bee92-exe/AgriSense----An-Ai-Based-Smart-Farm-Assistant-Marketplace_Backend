@@ -95,6 +95,18 @@ if (env.NODE_ENV !== 'production') {
   app.use('/uploads', express.static(uploadsDir));
 }
 
+// Profile photos. Kept out of `uploads/` because that directory is rotated for
+// temporary scans; a photo deleted after a day would leave every account back
+// on its initials. Served only in development, like the scan fallback above —
+// a deployed server has no durable disk for them yet.
+const avatarsDir = path.join(__dirname, '../avatar-uploads');
+if (!fs.existsSync(avatarsDir)) {
+  fs.mkdirSync(avatarsDir, { recursive: true });
+}
+if (env.NODE_ENV !== 'production') {
+  app.use('/avatars', express.static(avatarsDir));
+}
+
 // Every /api route gets a ceiling. Routers that already apply a tighter limiter
 // (auth, AI) keep it; this only covers the ones that had none.
 app.use('/api', apiLimiter);

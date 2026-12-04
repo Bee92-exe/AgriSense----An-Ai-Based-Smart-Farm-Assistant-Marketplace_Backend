@@ -69,7 +69,8 @@ function clean(value: string | undefined): string {
   return (value ?? '').trim().replace(/^["']|["']$/g, '');
 }
 
-function publicApiBase(): string {
+/** The origin this server is reachable at, for URLs stored as paths. */
+export function publicApiBase(): string {
   return (env.PUBLIC_API_URL ?? `http://127.0.0.1:${env.PORT}`).replace(/\/+$/, '');
 }
 

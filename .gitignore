@@ -30,3 +30,6 @@ tts_cache/
 # It is build output: `prisma generate` recreates it, and committing it would
 # put tens of thousands of generated lines in review.
 src/generated/
+
+# Uploaded profile photos (development fallback storage; never part of the repo).
+avatar-uploads/
