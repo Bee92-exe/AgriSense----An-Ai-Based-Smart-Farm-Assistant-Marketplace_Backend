@@ -3,6 +3,7 @@ import { Jimp } from 'jimp';
 import prisma from '../config/db';
 import { parseVoiceGender } from '../lib/voice';
 import { AppError } from '../lib/errors';
+import { isCompleteWebp } from '../lib/imageFormat';
 import { publicUserSelect, toPublicUser } from '../lib/serializers';
 import { deleteAvatarImage, uploadAvatarImage } from '../services/storageService';
 import { AuthRequest } from '../middleware/authMiddleware';
@@ -162,16 +163,23 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
     }
 
     // The magic-byte check above only reads a few bytes, so a truncated or
-    // corrupt file with an intact header would pass. Decoding is the only way to
-    // know the photo is readable — and a file that fails here must not replace
-    // the one that currently works.
-    try {
-      const decoded = await Jimp.fromBuffer(file.buffer);
-      if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');
-    } catch {
-      throw new AppError(400, 'validation_error', 'That image could not be read', [
-        { field: 'image', message: 'That image could not be read' },
-      ], 'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।');
+    // corrupt file with an intact header would pass — and then replace a photo
+    // that worked. A file that fails here must not reach storage.
+    const unreadable = new AppError(400, 'validation_error', 'That image could not be read', [
+      { field: 'image', message: 'That image could not be read' },
+    ], 'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।');
+
+    if (type === 'webp') {
+      // Jimp has no WebP plugin, so decoding is not an option; the RIFF header
+      // states the file's own length, which catches a truncated upload.
+      if (!isCompleteWebp(file.buffer)) throw unreadable;
+    } else {
+      try {
+        const decoded = await Jimp.fromBuffer(file.buffer);
+        if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');
+      } catch {
+        throw unreadable;
+      }
     }
 
     const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg';
