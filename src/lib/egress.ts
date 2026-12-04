@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { pipeline } from 'node:stream';
 import zlib from 'node:zlib';
 import net from 'node:net';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -177,32 +178,45 @@ export function requestPinned(
     // An absolute deadline, not `request.setTimeout`: that one only fires when
     // the socket goes idle, so a publisher dripping a byte a second keeps the
     // connection "active" and the request alive forever.
+    let request: http.ClientRequest | undefined;
+
     const deadline = setTimeout(() => {
-      request.destroy(new Error(`upstream deadline after ${timeoutMs}ms`));
+      // `request` is set below; if `get` threw, the timer is already cleared.
+      request?.destroy(new Error(`upstream deadline after ${timeoutMs}ms`));
     }, timeoutMs);
 
     const settle = () => clearTimeout(deadline);
 
-    const request = transport.get(
-      url,
-      {
-        headers: options.headers,
-        agent: false,
-        lookup: lookupPinned as never,
-      },
-      (response) => {
-        // The deadline covers the body too, so it is cleared when the body is
-        // done rather than when the headers arrive.
-        response.on('end', settle);
-        response.on('close', settle);
-        response.on('error', settle);
-        resolve({
-          status: response.statusCode ?? 0,
-          headers: response.headers,
-          stream: response,
-        });
-      },
-    );
+    try {
+      request = transport.get(
+        url,
+        {
+          headers: options.headers,
+          agent: false,
+          lookup: lookupPinned as never,
+        },
+        (response) => {
+          // The deadline covers the body too, so it is cleared when the body is
+          // done rather than when the headers arrive.
+          response.on('end', settle);
+          response.on('close', settle);
+          response.on('error', settle);
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            stream: response,
+          });
+        },
+      );
+    } catch (error) {
+      // `http.get` throws synchronously on some URLs it cannot turn into a
+      // request (invalid userinfo, for one). Letting that escape would leave the
+      // deadline armed with no request to destroy, and the timer would throw
+      // into an empty stack seconds later.
+      settle();
+      reject(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
 
     request.on('error', (error) => {
       settle();
@@ -223,15 +237,21 @@ export function requestPinned(
  */
 export function decodeBody(stream: Readable, contentEncoding: unknown): Readable {
   const encoding = String(contentEncoding ?? '').trim().toLowerCase();
-  switch (encoding) {
-    case 'gzip':
-    case 'x-gzip':
-      return stream.pipe(zlib.createGunzip());
-    case 'deflate':
-      return stream.pipe(zlib.createInflate());
-    case 'br':
-      return stream.pipe(zlib.createBrotliDecompress());
-    default:
-      return stream;
-  }
+
+  let decoder: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null = null;
+  if (encoding === 'gzip' || encoding === 'x-gzip') decoder = zlib.createGunzip();
+  else if (encoding === 'deflate') decoder = zlib.createInflate();
+  else if (encoding === 'br') decoder = zlib.createBrotliDecompress();
+
+  if (!decoder) return stream;
+
+  // `pipe` does not forward a source error or an early close to the decoder, so
+  // a deadline that destroys the upstream response would leave the consumer
+  // waiting for an end that never comes. `pipeline` tears both down, and the
+  // error reaches the reader.
+  pipeline(stream, decoder, (error) => {
+    if (error) decoder.destroy(error);
+  });
+
+  return decoder;
 }

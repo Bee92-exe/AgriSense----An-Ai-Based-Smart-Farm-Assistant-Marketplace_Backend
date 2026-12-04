@@ -186,3 +186,35 @@ describe('decodeBody', () => {
     );
   });
 });
+
+describe('upstream failures reach the reader', () => {
+  it('rejects a compressed body whose upstream dies, instead of hanging', async () => {
+    // The deadline destroys the upstream response mid-body. `pipe` would leave
+    // the gunzip decoder waiting for an end that never arrives, so the handler
+    // would hold the request open forever.
+    await withServer(
+      (_request, response) => {
+        response.writeHead(200, { 'content-type': 'image/png', 'content-encoding': 'gzip' });
+        // Valid gzip header, then nothing — the stream never ends.
+        response.write(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]));
+      },
+      async (port) => {
+        const response = await requestPinned(
+          { url: new URL(`http://example.invalid:${port}/x.png`), address: '127.0.0.1', family: 4 },
+          { timeoutMs: 300 },
+        );
+        const body = decodeBody(response.stream, response.headers['content-encoding']);
+        await expect(collect(body)).rejects.toThrow();
+      },
+    );
+  });
+
+  it('rejects rather than throwing when the request cannot be built', async () => {
+    // `http.get` throws synchronously on this one. Escaping here would leave the
+    // deadline armed with no request, and the timer would throw seconds later
+    // with no stack to catch it.
+    await expect(
+      requestPinned({ url: new URL('http://%FF@1.1.1.1/x.png'), address: '1.1.1.1', family: 4 }),
+    ).rejects.toThrow();
+  });
+});
