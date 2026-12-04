@@ -33,9 +33,9 @@ export function isCompleteWebp(buffer: Buffer): boolean {
 export type ImageDimensions = {
   width: number;
   height: number;
-  /// Bytes per pixel once decoded. A 16-bit RGBA PNG costs eight times what an
-  /// 8-bit RGB JPEG of the same dimensions does, so a pixel count alone is not
-  /// a memory estimate.
+  /// Bytes per pixel once decoded. Every format is decoded to 8-bit RGBA, so
+  /// this is always four — a pixel count alone is not a memory estimate because
+  /// the decoder's output is what has to fit, not the file.
   bytesPerPixel: number;
 };
 
@@ -46,14 +46,13 @@ export function readImageDimensions(buffer: Buffer): ImageDimensions | null {
     buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
     buffer.toString('ascii', 12, 16) === 'IHDR'
   ) {
-    const bitDepth = buffer[24] ?? 8;
-    const colourType = buffer[25] ?? 6;
-    // 0 grey, 2 RGB, 3 palette, 4 grey+alpha, 6 RGBA.
-    const channels = colourType === 2 ? 3 : colourType === 4 ? 2 : colourType === 6 ? 4 : 1;
+    // Jimp decodes every format to 8-bit RGBA, so the memory cost is four bytes
+    // per pixel whatever the source samples are. Counting the source samples
+    // (one for greyscale, one for an indexed image) undercounts it fourfold.
     return {
       width: buffer.readUInt32BE(16),
       height: buffer.readUInt32BE(20),
-      bytesPerPixel: Math.max(1, Math.ceil((channels * bitDepth) / 8)),
+      bytesPerPixel: 4,
     };
   }
 
