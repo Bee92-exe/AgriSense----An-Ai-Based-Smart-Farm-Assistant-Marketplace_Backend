@@ -1,6 +1,8 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 
-import { assertPublicHttpUrl, EgressBlockedError } from '../src/lib/egress';
+import { assertPublicHttpUrl, EgressBlockedError, requestPinned, resolvePublicUrl } from '../src/lib/egress';
 
 /**
  * The relay fetches a URL scraped from a publisher page, so this is the only
@@ -49,5 +51,46 @@ describe('assertPublicHttpUrl', () => {
     // A literal public address, so the test does not depend on DNS.
     const url = await assertPublicHttpUrl('https://1.1.1.1/image.png');
     expect(url.hostname).toBe('1.1.1.1');
+  });
+});
+
+describe('resolvePublicUrl', () => {
+  it('returns the address the socket must use', async () => {
+    const target = await resolvePublicUrl('https://1.1.1.1/image.png');
+    expect(target.address).toBe('1.1.1.1');
+    expect(target.family).toBe(4);
+  });
+});
+
+describe('requestPinned', () => {
+  it('connects to the pinned address, not to whatever the name resolves to', async () => {
+    // The proof that the socket is pinned: `example.invalid` does not resolve at
+    // all, so this request can only succeed if the pinned address is used.
+    const server = http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'image/png' });
+      response.end(Buffer.from('pinned'));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const response = await requestPinned({
+        url: new URL(`http://example.invalid:${port}/x.png`),
+        address: '127.0.0.1',
+        family: 4,
+      });
+
+      const body = await new Promise<string>((resolve, reject) => {
+        const parts: Buffer[] = [];
+        response.stream.on('data', (chunk: Buffer) => parts.push(chunk));
+        response.stream.on('end', () => resolve(Buffer.concat(parts).toString()));
+        response.stream.on('error', reject);
+      });
+
+      expect(response.status).toBe(200);
+      expect(body).toBe('pinned');
+    } finally {
+      server.close();
+    }
   });
 });

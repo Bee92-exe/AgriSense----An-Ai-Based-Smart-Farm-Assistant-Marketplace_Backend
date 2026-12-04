@@ -1,4 +1,8 @@
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import type { IncomingHttpHeaders } from 'node:http';
+import type { Readable } from 'node:stream';
 import { lookup } from 'node:dns/promises';
 
 /**
@@ -11,11 +15,10 @@ import { lookup } from 'node:dns/promises';
  * service or anything else reachable from inside the network, and read the
  * response back through the relay.
  *
- * This is address filtering, not a sandbox: a hostname is resolved once here and
- * then resolved again by `fetch`, so a DNS server that answers differently the
- * second time can still reach a blocked address. That window is accepted, and
- * the alternative — pinning the socket to the address we validated — needs a
- * custom agent rather than `fetch`.
+ * The name is resolved here and the socket is then pinned to the address that
+ * was checked (`requestPinned`). Letting `fetch` resolve again would reopen the
+ * window this closes: a DNS server that answers publicly for us and privately
+ * for `fetch` reaches a blocked address through a name that passed inspection.
  */
 
 /** Addresses that must never be reachable from a user-influenced URL. */
@@ -65,9 +68,28 @@ function isBlockedAddress(address: string): boolean {
  *
  * Resolution is checked for *every* address a name returns: a host that answers
  * with one public and one private address is rejected, because we cannot choose
- * which one `fetch` will use.
+ * which one a second resolver would use.
  */
+/** Validates a URL and returns it. Thin wrapper over {@link resolvePublicUrl}. */
 export async function assertPublicHttpUrl(raw: string): Promise<URL> {
+  return (await resolvePublicUrl(raw)).url;
+}
+
+/** A URL that passed the policy, with the address the socket must use. */
+export type ResolvedTarget = {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+};
+
+/**
+ * Validates a URL and resolves it to a single public address.
+ *
+ * Every address the name returns is checked, and the first is the one the
+ * caller must connect to. If any answer is blocked the whole name is refused —
+ * we cannot choose which address a second resolver would pick.
+ */
+export async function resolvePublicUrl(raw: string): Promise<ResolvedTarget> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -86,10 +108,10 @@ export async function assertPublicHttpUrl(raw: string): Promise<URL> {
     if (isBlockedAddress(host)) {
       throw new EgressBlockedError(`Refusing address ${host}`);
     }
-    return url;
+    return { url, address: host, family: net.isIPv6(host) ? 6 : 4 };
   }
 
-  let records: Array<{ address: string }>;
+  let records: Array<{ address: string; family: number }>;
   try {
     records = await lookup(host, { all: true, verbatim: true });
   } catch {
@@ -105,5 +127,71 @@ export async function assertPublicHttpUrl(raw: string): Promise<URL> {
     }
   }
 
-  return url;
+  const [first] = records;
+  return { url, address: first.address, family: first.family === 6 ? 6 : 4 };
+}
+
+export type UpstreamResponse = {
+  status: number;
+  headers: IncomingHttpHeaders;
+  stream: Readable;
+};
+
+/**
+ * GETs a validated target with the socket pinned to its address.
+ *
+ * `lookup` hands the socket the address we already checked, so nothing is
+ * resolved a second time. `agent: false` is deliberate: a pooled keep-alive
+ * socket is keyed by host and port, so a later request to the same publisher
+ * could reuse a connection pinned to a different address.
+ */
+export function requestPinned(
+  target: ResolvedTarget,
+  options: { headers?: Record<string, string>; timeoutMs?: number } = {},
+): Promise<UpstreamResponse> {
+  const { url, address, family } = target;
+  const transport = url.protocol === 'https:' ? https : http;
+  const timeoutMs = options.timeoutMs ?? 8_000;
+
+  const lookupPinned = (
+    _hostname: string,
+    lookupOptions: { all?: boolean },
+    callback: (...args: never[]) => void,
+  ): void => {
+    const done = callback as unknown as (
+      error: NodeJS.ErrnoException | null,
+      addressOrList: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void;
+    // Node 22 enables `autoSelectFamily` by default, which asks for every
+    // address. Returning the list keeps that path working with one entry.
+    if (lookupOptions?.all) {
+      done(null, [{ address, family }]);
+      return;
+    }
+    done(null, address, family);
+  };
+
+  return new Promise<UpstreamResponse>((resolve, reject) => {
+    const request = transport.get(
+      url,
+      {
+        headers: options.headers,
+        agent: false,
+        lookup: lookupPinned as never,
+      },
+      (response) => {
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          stream: response,
+        });
+      },
+    );
+
+    request.setTimeout(timeoutMs, () => {
+      request.destroy(new Error(`upstream timeout after ${timeoutMs}ms`));
+    });
+    request.on('error', reject);
+  });
 }

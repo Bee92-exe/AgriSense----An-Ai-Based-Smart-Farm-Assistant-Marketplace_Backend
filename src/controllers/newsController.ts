@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db';
-import { assertPublicHttpUrl } from '../lib/egress';
+import { requestPinned, resolvePublicUrl, type UpstreamResponse } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
@@ -197,42 +197,41 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
   const MAX_REDIRECTS = 3;
 
   // The destination is an og:image scraped from a publisher page, so it is not
-  // ours. Every hop goes through the egress policy, and redirects are followed
-  // by hand rather than by `fetch`, because `redirect: 'follow'` would let the
-  // publisher bounce the API anywhere it liked after the first check.
+  // ours. Every hop goes through the egress policy, and the socket is pinned to
+  // the address that policy approved — `fetch` would resolve the name again and
+  // a DNS answer that changed in between would reach a blocked address.
   let target = item.imageUrls[index];
-  let upstream: globalThis.Response | null = null;
+  let upstream: UpstreamResponse | null = null;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    let url: URL;
+    let resolved;
     try {
-      url = await assertPublicHttpUrl(target);
+      resolved = await resolvePublicUrl(target);
     } catch {
       // A destination outside the policy is treated as an unavailable picture:
       // the reader sees no image, and the API never touches the address.
       throw new AppError(404, 'not_found', 'News image unavailable');
     }
 
-    let response: globalThis.Response;
+    let response: UpstreamResponse;
     try {
-      response = await fetch(url, {
+      response = await requestPinned(resolved, {
         headers: {
           'User-Agent': USER_AGENT,
           Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
         },
-        signal: AbortSignal.timeout(8_000),
-        redirect: 'manual',
+        timeoutMs: 8_000,
       });
     } catch {
       throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
     }
 
-    const location = response.headers.get('location');
+    const location = response.headers.location;
     if (response.status >= 300 && response.status < 400 && location) {
       // Following a redirect without draining the body leaves the publisher's
       // response streaming into a connection nobody reads.
-      await response.body?.cancel().catch(() => undefined);
-      target = new URL(location, url).toString();
+      response.stream.destroy();
+      target = new URL(location, resolved.url).toString();
       continue;
     }
 
@@ -244,38 +243,38 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
     throw new AppError(502, 'upstream_unreachable', 'Image source redirected too many times');
   }
 
-  const contentType = upstream.headers.get('content-type') ?? '';
+  const contentType = String(upstream.headers['content-type'] ?? '');
   // Some publishers answer a challenge page with 200 and text/html. Treating
   // that as "no picture" keeps a bot wall out of the article layout.
-  if (!upstream.ok || !contentType.startsWith('image/')) {
+  if (upstream.status < 200 || upstream.status >= 300 || !contentType.startsWith('image/')) {
+    upstream.stream.destroy();
     throw new AppError(404, 'not_found', 'News image unavailable');
   }
 
-  const declared = Number(upstream.headers.get('content-length') ?? 0);
+  const declared = Number(upstream.headers['content-length'] ?? 0);
   if (declared > MAX_BYTES) {
     // Same reason: refuse without downloading the thing we just refused.
-    await upstream.body?.cancel().catch(() => undefined);
+    upstream.stream.destroy();
     throw new AppError(413, 'too_large', 'News image is too large');
   }
 
-  // Read with a ceiling rather than `arrayBuffer()`, which buffers the whole
-  // body before the size check gets a chance to run.
-  const reader = upstream.body?.getReader();
-  if (!reader) {
-    throw new AppError(502, 'upstream_unreachable', 'Image source sent no body');
-  }
-
-  const chunks: Uint8Array[] = [];
+  // Read with a ceiling rather than buffering, so a publisher serving an endless
+  // response cannot exhaust memory before the limit is applied.
+  const chunks: Buffer[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BYTES) {
-      await reader.cancel().catch(() => undefined);
-      throw new AppError(413, 'too_large', 'News image is too large');
+  try {
+    for await (const chunk of upstream.stream) {
+      const buffer = chunk as Buffer;
+      total += buffer.byteLength;
+      if (total > MAX_BYTES) {
+        upstream.stream.destroy();
+        throw new AppError(413, 'too_large', 'News image is too large');
+      }
+      chunks.push(buffer);
     }
-    chunks.push(value);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
   }
 
   res.setHeader('Content-Type', contentType);
