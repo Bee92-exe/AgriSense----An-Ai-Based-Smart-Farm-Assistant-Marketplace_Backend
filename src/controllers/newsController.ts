@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db';
+import { assertPublicHttpUrl } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
@@ -192,18 +193,52 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
     throw new AppError(404, 'not_found', 'News image not found');
   }
 
-  let upstream: globalThis.Response;
-  try {
-    upstream = await fetch(item.imageUrls[index], {
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
-      },
-      signal: AbortSignal.timeout(8_000),
-      redirect: 'follow',
-    });
-  } catch {
-    throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
+  const MAX_BYTES = 5 * 1024 * 1024;
+  const MAX_REDIRECTS = 3;
+
+  // The destination is an og:image scraped from a publisher page, so it is not
+  // ours. Every hop goes through the egress policy, and redirects are followed
+  // by hand rather than by `fetch`, because `redirect: 'follow'` would let the
+  // publisher bounce the API anywhere it liked after the first check.
+  let target = item.imageUrls[index];
+  let upstream: globalThis.Response | null = null;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let url: URL;
+    try {
+      url = await assertPublicHttpUrl(target);
+    } catch {
+      // A destination outside the policy is treated as an unavailable picture:
+      // the reader sees no image, and the API never touches the address.
+      throw new AppError(404, 'not_found', 'News image unavailable');
+    }
+
+    let response: globalThis.Response;
+    try {
+      response = await fetch(url, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(8_000),
+        redirect: 'manual',
+      });
+    } catch {
+      throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
+    }
+
+    const location = response.headers.get('location');
+    if (response.status >= 300 && response.status < 400 && location) {
+      target = new URL(location, url).toString();
+      continue;
+    }
+
+    upstream = response;
+    break;
+  }
+
+  if (!upstream) {
+    throw new AppError(502, 'upstream_unreachable', 'Image source redirected too many times');
   }
 
   const contentType = upstream.headers.get('content-type') ?? '';
@@ -213,14 +248,36 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
     throw new AppError(404, 'not_found', 'News image unavailable');
   }
 
-  const bytes = Buffer.from(await upstream.arrayBuffer());
-  if (bytes.byteLength > 5 * 1024 * 1024) {
+  const declared = Number(upstream.headers.get('content-length') ?? 0);
+  if (declared > MAX_BYTES) {
     throw new AppError(413, 'too_large', 'News image is too large');
   }
 
+  // Read with a ceiling rather than `arrayBuffer()`, which buffers the whole
+  // body before the size check gets a chance to run.
+  const reader = upstream.body?.getReader();
+  if (!reader) {
+    throw new AppError(502, 'upstream_unreachable', 'Image source sent no body');
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new AppError(413, 'too_large', 'News image is too large');
+    }
+    chunks.push(value);
+  }
+
   res.setHeader('Content-Type', contentType);
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  res.status(200).send(bytes);
+  // An hour rather than a day: the handler already refuses an archived item, but
+  // a cached copy would keep its picture public for the whole TTL.
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.status(200).send(Buffer.concat(chunks));
 };
 
 /**

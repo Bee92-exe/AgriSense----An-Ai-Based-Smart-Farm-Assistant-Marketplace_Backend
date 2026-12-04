@@ -1,0 +1,47 @@
+import { describe, expect, it } from 'vitest';
+
+import { assertPublicHttpUrl, EgressBlockedError } from '../src/lib/egress';
+
+/**
+ * The relay fetches a URL scraped from a publisher page, so this is the only
+ * thing standing between a compromised publisher and the API's own network.
+ */
+describe('assertPublicHttpUrl', () => {
+  it('refuses the cloud metadata address', async () => {
+    await expect(assertPublicHttpUrl('http://169.254.169.254/latest/meta-data/')).rejects.toBeInstanceOf(
+      EgressBlockedError,
+    );
+  });
+
+  it('refuses loopback in every spelling', async () => {
+    for (const url of ['http://127.0.0.1/x', 'http://127.1.2.3/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]/']) {
+      await expect(assertPublicHttpUrl(url)).rejects.toBeInstanceOf(EgressBlockedError);
+    }
+  });
+
+  it('refuses private and link-local ranges', async () => {
+    for (const url of ['http://10.0.0.5/', 'http://172.16.4.4/', 'http://192.168.1.10/', 'http://100.64.0.1/']) {
+      await expect(assertPublicHttpUrl(url)).rejects.toBeInstanceOf(EgressBlockedError);
+    }
+  });
+
+  it('refuses a name that resolves to loopback', async () => {
+    await expect(assertPublicHttpUrl('http://localhost:3000/')).rejects.toBeInstanceOf(EgressBlockedError);
+  });
+
+  it('refuses non-http schemes', async () => {
+    for (const url of ['file:///etc/passwd', 'ftp://example.com/a.png', 'javascript:alert(1)']) {
+      await expect(assertPublicHttpUrl(url)).rejects.toBeInstanceOf(EgressBlockedError);
+    }
+  });
+
+  it('refuses a value that is not a URL at all', async () => {
+    await expect(assertPublicHttpUrl('not a url')).rejects.toBeInstanceOf(EgressBlockedError);
+  });
+
+  it('allows a public address', async () => {
+    // A literal public address, so the test does not depend on DNS.
+    const url = await assertPublicHttpUrl('https://1.1.1.1/image.png');
+    expect(url.hostname).toBe('1.1.1.1');
+  });
+});
