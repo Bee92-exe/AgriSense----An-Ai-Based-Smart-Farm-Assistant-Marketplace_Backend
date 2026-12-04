@@ -384,7 +384,13 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
     headers,
   });
 
-  if (inspect.status === 404) {
+  // Supabase answers a missing bucket with HTTP 400 and a `NoSuchBucket` body
+  // (the embedded `statusCode` is 404, the response code is not), so a status
+  // check alone left the bucket uncreated and every upload returning 503.
+  const inspectBody = inspect.ok ? '' : await inspect.text().catch(() => '');
+  const missing = inspect.status === 404 || /NoSuchBucket/i.test(inspectBody);
+
+  if (missing) {
     const created = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
       method: 'POST',
       headers,

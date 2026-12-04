@@ -12,7 +12,16 @@ const router = Router();
 // what arrived so a future change to this limit cannot bypass the rule.
 const avatarUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    files: 1,
+    // Bound the text fields as well: `fileSize` only caps the file, so without
+    // these a signed-in user could send thousands of parts to an endpoint that
+    // holds the whole request in memory.
+    fields: 4,
+    fieldSize: 1024,
+    parts: 8,
+  },
 });
 
 // Protect all routes with authentication middleware

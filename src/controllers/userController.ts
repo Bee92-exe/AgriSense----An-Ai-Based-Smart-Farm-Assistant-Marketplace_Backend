@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import { Jimp } from 'jimp';
 import prisma from '../config/db';
 import { parseVoiceGender } from '../lib/voice';
 import { AppError } from '../lib/errors';
@@ -74,19 +75,23 @@ export const updateMyProfile = async (req: AuthRequest, res: Response): Promise<
   const trimmedDistrict =
     typeof district === 'string' && district.trim().length > 0 ? district.trim() : undefined;
 
-  // An empty string arrives when the farmer clears the field; treating that as
-  // "no change" would silently keep the old number, so it is rejected instead.
-  let landSize: number | undefined;
-  if (farmSize !== undefined && farmSize !== null && farmSize !== '') {
-    landSize = Number(farmSize);
-    if (!Number.isFinite(landSize) || landSize < 0 || landSize > 10000) {
-      throw new AppError(
-        400,
-        'validation_error',
-        'Farm size must be a number between 0 and 10000',
-        [{ field: 'farmSize', message: 'Farm size must be a number between 0 and 10000' }],
-        'জমির পরিমাণ ০ থেকে ১০০০০ এর মধ্যে একটি সংখ্যা হতে হবে।',
-      );
+  // Absent means "no change"; an empty string means the farmer cleared the box,
+  // which has to remove the number rather than quietly keep the old one.
+  let landSize: number | null | undefined;
+  if (farmSize !== undefined && farmSize !== null) {
+    if (farmSize === '') {
+      landSize = null;
+    } else {
+      landSize = Number(farmSize);
+      if (!Number.isFinite(landSize) || landSize < 0 || landSize > 10000) {
+        throw new AppError(
+          400,
+          'validation_error',
+          'Farm size must be a number between 0 and 10000',
+          [{ field: 'farmSize', message: 'Farm size must be a number between 0 and 10000' }],
+          'জমির পরিমাণ ০ থেকে ১০০০০ এর মধ্যে একটি সংখ্যা হতে হবে।',
+        );
+      }
     }
   }
 
@@ -154,6 +159,19 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
       throw new AppError(400, 'validation_error', 'Only JPEG, PNG or WebP images are accepted', [
         { field: 'image', message: 'Only JPEG, PNG or WebP images are accepted' },
       ], 'শুধু JPEG, PNG বা WebP ছবি নেওয়া হয়।');
+    }
+
+    // The magic-byte check above only reads a few bytes, so a truncated or
+    // corrupt file with an intact header would pass. Decoding is the only way to
+    // know the photo is readable — and a file that fails here must not replace
+    // the one that currently works.
+    try {
+      const decoded = await Jimp.fromBuffer(file.buffer);
+      if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');
+    } catch {
+      throw new AppError(400, 'validation_error', 'That image could not be read', [
+        { field: 'image', message: 'That image could not be read' },
+      ], 'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।');
     }
 
     const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg';

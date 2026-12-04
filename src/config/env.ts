@@ -71,6 +71,12 @@ const envSchema = z.object({
   /// What the platform keeps from each vendor sale, as a percentage. Used to
   /// derive the vendor's commission and net payout from real order subtotals.
   PLATFORM_COMMISSION_PERCENT: z.coerce.number().min(0).max(100).default(10),
+}).refine((cfg) => cfg.SUPABASE_AVATAR_BUCKET !== cfg.SUPABASE_STORAGE_BUCKET, {
+  // The avatar bucket is made public on first upload, so pointing both settings
+  // at one bucket would publish every crop scan that shares it.
+  message:
+    'SUPABASE_AVATAR_BUCKET must differ from SUPABASE_STORAGE_BUCKET: the avatar bucket is public, crop scans are private',
+  path: ['SUPABASE_AVATAR_BUCKET'],
 });
 
 const parsed = envSchema.safeParse({ ...process.env, PORT: port });
