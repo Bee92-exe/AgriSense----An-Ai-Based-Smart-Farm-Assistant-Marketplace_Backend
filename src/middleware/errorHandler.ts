@@ -31,12 +31,15 @@ export const errorHandler = (
   // Multer rejects oversized or unexpected uploads before the handler runs, so
   // the controller's own 413 never fires. Map it here or the client sees a 500.
   if (err instanceof multer.MulterError) {
+    // Generic, not audio-specific: this handler covers every multer route, and
+    // an oversized profile photo was being reported as "Audio file is too
+    // large". The client does not match on the code.
     const tooLarge = err.code === 'LIMIT_FILE_SIZE';
     res.status(tooLarge ? 413 : 400).json({
       success: false,
-      code: tooLarge ? 'audio_too_large' : 'upload_error',
-      message: tooLarge ? 'Audio file is too large' : err.message,
-      message_bn: tooLarge ? 'অডিও ফাইলটি খুব বড়।' : 'ফাইলটি আপলোড করা যায়নি।',
+      code: tooLarge ? 'file_too_large' : 'upload_error',
+      message: tooLarge ? 'File is too large' : err.message,
+      message_bn: tooLarge ? 'ফাইলটি খুব বড়।' : 'ফাইলটি আপলোড করা যায়নি।',
     });
     return;
   }
