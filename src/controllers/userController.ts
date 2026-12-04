@@ -11,9 +11,9 @@ import { AuthRequest } from '../middleware/authMiddleware';
 /** 5 MB is generous for a face and small enough to stay inside one request. */
 const AVATAR_LIMIT_BYTES = 5 * 1024 * 1024;
 
-/// 24 MP: comfortably above any phone camera and far below what would exhaust
-/// the process when decoded.
-const MAX_AVATAR_PIXELS = 24_000_000;
+/// 50 MP: above a 48 MP phone camera, the largest a farmer is likely to hand
+/// us, and below the point where decoding would exhaust the process.
+const MAX_AVATAR_PIXELS = 50_000_000;
 
 /**
  * The client's claimed MIME type is not evidence, and the file is served back
@@ -195,7 +195,14 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
       // 30000x30000 and expand to gigabytes. Check the header before handing
       // the bytes to a decoder.
       const size = readImageDimensions(file.buffer);
-      if (!size || size.width * size.height > MAX_AVATAR_PIXELS) throw unreadable;
+      if (!size) throw unreadable;
+      if (size.width * size.height > MAX_AVATAR_PIXELS) {
+        // Its own message: "could not be read" is wrong for a photo that is
+        // perfectly readable and merely too large to decode.
+        throw new AppError(400, 'validation_error', 'That photo is too large — choose a smaller one', [
+          { field: 'image', message: 'That photo is too large' },
+        ], 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।');
+      }
 
       try {
         const decoded = await Jimp.fromBuffer(file.buffer);

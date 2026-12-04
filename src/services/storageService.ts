@@ -413,7 +413,13 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
     }
   } else if (inspect.ok) {
     const info = (await inspect.json().catch(() => null)) as { public?: boolean } | null;
-    if (info && info.public === false) {
+    if (!info) {
+      // The body could not be read, so whether the bucket is public is unknown.
+      // Caching it as ready here would let later uploads succeed into a private
+      // bucket: the objects are stored and the photos stay unreachable.
+      throw new Error('Avatar bucket state could not be read');
+    }
+    if (info.public === false) {
       const updated = await fetch(`${supabaseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`, {
         method: 'PUT',
         headers,

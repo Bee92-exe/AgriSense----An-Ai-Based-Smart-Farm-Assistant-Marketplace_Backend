@@ -45,6 +45,12 @@ export function readImageDimensions(buffer: Buffer): { width: number; height: nu
     let offset = 2;
     while (offset + 9 < buffer.length) {
       if (buffer[offset] !== 0xff) return null;
+      // A marker may be preceded by any number of 0xFF fill bytes; skipping only
+      // one would walk past the frame header of an otherwise valid file.
+      while (buffer[offset + 1] === 0xff) {
+        offset += 1;
+        if (offset + 9 >= buffer.length) return null;
+      }
       const marker = buffer[offset + 1];
       // Standalone markers carry no length.
       if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
@@ -58,7 +64,12 @@ export function readImageDimensions(buffer: Buffer): { width: number; height: nu
         (marker >= 0xc9 && marker <= 0xcb) ||
         (marker >= 0xcd && marker <= 0xcf);
       if (isStartOfFrame) {
-        return { height: buffer.readUInt16BE(offset + 5), width: buffer.readUInt16BE(offset + 7) };
+        const height = buffer.readUInt16BE(offset + 5);
+        const width = buffer.readUInt16BE(offset + 7);
+        // A zero height means the frame defers it to a later marker; treating
+        // that as zero pixels would slip past any limit, so it is "unknown".
+        if (height === 0 || width === 0) return null;
+        return { height, width };
       }
       if (length < 2) return null;
       offset += 2 + length;

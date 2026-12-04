@@ -70,7 +70,23 @@ describe('readImageDimensions', () => {
     // 30000 x 30000 is 900 MP — a few hundred KB compressed, gigabytes decoded.
     const bomb = readImageDimensions(pngHeader(30000, 30000));
     expect(bomb).not.toBeNull();
-    expect((bomb!.width * bomb!.height) > 24_000_000).toBe(true);
+    expect((bomb!.width * bomb!.height) > 50_000_000).toBe(true);
+  });
+
+  it('accepts a 48 MP phone photo', () => {
+    // 8000 x 6000 is a common phone camera; it must not be refused.
+    const size = readImageDimensions(jpegHeader(8000, 6000));
+    expect(size).toEqual({ width: 8000, height: 6000 });
+    expect(size!.width * size!.height).toBeLessThanOrEqual(50_000_000);
+  });
+
+  it('reads through 0xFF fill bytes before a marker', () => {
+    const padded = Buffer.concat([jpegHeader(8000, 6000).subarray(0, 2), Buffer.from([0xff, 0xff]), jpegHeader(8000, 6000).subarray(2)]);
+    expect(readImageDimensions(padded)).toEqual({ width: 8000, height: 6000 });
+  });
+
+  it('treats a deferred (zero) height as unknown rather than zero pixels', () => {
+    expect(readImageDimensions(jpegHeader(4000, 0))).toBeNull();
   });
 
   it('returns null for bytes it cannot read', () => {
