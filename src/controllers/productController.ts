@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Request, Response } from 'express';
 import prisma from '../config/db';
+import { canonicalProductCategory } from '../lib/productCategory';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
@@ -116,8 +117,25 @@ export const getAllProducts = async (req: Request, res: Response): Promise<void>
   const page = Math.max(1, Number(req.query.page ?? 1) || 1);
   const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
 
+  // `category` arrives as a canonical key from the app, but older rows store
+  // `Seeds` / `Tools` / `Fertilizer`. Matching the key exactly hid every one of
+  // those products from the filter, so the key is resolved to the stored
+  // spellings that share it.
+  let categoryFilter: string[] | null = null;
+  if (category && category !== 'All') {
+    const canonical = canonicalProductCategory(category);
+    const stored = await prisma.product.findMany({
+      distinct: ['category'],
+      select: { category: true },
+    });
+    categoryFilter = stored
+      .map((row) => row.category)
+      .filter((raw) => canonicalProductCategory(raw) === canonical);
+    if (categoryFilter.length === 0) categoryFilter = [canonical];
+  }
+
   const where = {
-    ...(category && category !== 'All' ? { category } : {}),
+    ...(categoryFilter ? { category: { in: categoryFilter } } : {}),
     ...(text ? { name: { contains: text, mode: 'insensitive' as const } } : {}),
     ...(Number.isFinite(priceMin) || Number.isFinite(priceMax)
       ? {
@@ -155,7 +173,10 @@ export const getProductCategories = async (_req: Request, res: Response): Promis
     select: { category: true },
     orderBy: { category: 'asc' },
   });
-  res.status(200).json({ success: true, categories: rows.map((row) => row.category) });
+  // Deduplicated after canonicalisation: `fertilizer` and `Fertilizer` are one
+  // category, and the app showed two chips with the same Bangla label.
+  const categories = [...new Set(rows.map((row) => canonicalProductCategory(row.category)))].sort();
+  res.status(200).json({ success: true, categories });
 };
 
 export const getProductById = async (req: Request, res: Response): Promise<void> => {

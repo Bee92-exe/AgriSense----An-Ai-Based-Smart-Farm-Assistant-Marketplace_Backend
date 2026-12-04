@@ -383,12 +383,15 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
   const inspect = await fetch(`${supabaseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`, {
     headers,
   });
-
-  // Supabase answers a missing bucket with HTTP 400 and a `NoSuchBucket` body
-  // (the embedded `statusCode` is 404, the response code is not), so a status
-  // check alone left the bucket uncreated and every upload returning 503.
-  const inspectBody = inspect.ok ? '' : await inspect.text().catch(() => '');
-  const missing = inspect.status === 404 || /NoSuchBucket/i.test(inspectBody);
+  const inspectDetail = inspect.ok ? '' : await inspect.text();
+  // Supabase's storage API answers a missing bucket with HTTP 400 and a body
+  // whose own statusCode is 404 (`NoSuchBucket`), not with a bare 404. Matching
+  // only on the HTTP status meant the bucket was never created on a real
+  // project and every first upload failed with storage_unavailable.
+  const missing =
+    inspect.status === 404 ||
+    /NoSuchBucket|Bucket not found/i.test(inspectDetail) ||
+    inspectDetail.includes('"statusCode":404');
 
   if (missing) {
     const created = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
@@ -398,7 +401,9 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
     });
     if (!created.ok && created.status !== 409) {
       const detail = await created.text();
-      throw new Error(`Avatar bucket could not be created (${created.status}): ${detail}`);
+      if (!/already exists|Duplicate/i.test(detail)) {
+        throw new Error(`Avatar bucket could not be created (${created.status}): ${detail}`);
+      }
     }
   } else if (inspect.ok) {
     const info = (await inspect.json().catch(() => null)) as { public?: boolean } | null;
@@ -414,8 +419,7 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
       }
     }
   } else {
-    const detail = await inspect.text();
-    throw new Error(`Avatar bucket is unavailable (${inspect.status}): ${detail}`);
+    throw new Error(`Avatar bucket is unavailable (${inspect.status}): ${inspectDetail}`);
   }
 
   avatarBucketReady = bucket;
@@ -491,7 +495,11 @@ export async function uploadAvatarImage(
         Authorization: `Bearer ${serviceKey}`,
         'Content-Type': mime,
         'x-upsert': 'true',
-        'cache-control': 'public, max-age=31536000, immutable',
+        // Filenames are unique per upload, so a long cache mostly helps — but a
+        // deleted or replaced photo must stop being served from the CDN edge.
+        // A year with `immutable` meant a deleted face kept loading for anyone
+        // who had the old URL, so the TTL is an hour, revalidated after that.
+        'cache-control': 'public, max-age=3600',
       },
       body: bytes,
     },

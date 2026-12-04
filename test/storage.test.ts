@@ -256,7 +256,9 @@ describe('avatar storage', () => {
 
     // A fresh bucket name per test: the service caches the "bucket is ready"
     // probe per bucket, exactly so a hot path does not re-check it every upload.
-    function fakeStorage(options: { bucketStatus?: number; uploadStatus?: number } = {}) {
+    function fakeStorage(
+      options: { bucketStatus?: number; bucketBody?: string; uploadStatus?: number } = {},
+    ) {
       calls.length = 0;
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
@@ -264,7 +266,7 @@ describe('avatar storage', () => {
         calls.push({ url, method, body: init?.body });
 
         if (url.includes('/storage/v1/bucket/') && method === 'GET') {
-          return new Response('{"public":true}', {
+          return new Response(options.bucketBody ?? '{"public":true}', {
             status: options.bucketStatus ?? 200,
             headers: { 'Content-Type': 'application/json' },
           });
@@ -319,6 +321,23 @@ describe('avatar storage', () => {
       expect(created).toBeDefined();
       expect(String(created!.body)).toContain('"public":true');
       expect(result.storedRef).toContain('storage:avatars-test-create/');
+    });
+
+    it('creates the bucket when Supabase answers 400 NoSuchBucket', async () => {
+      // The real API uses 400 with a 404 inside the body for a missing bucket.
+      // Treating only a bare 404 as missing left the bucket uncreated and every
+      // upload failed with storage_unavailable on a real project.
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-400';
+      fakeStorage({
+        bucketStatus: 400,
+        bucketBody: '{"statusCode":"404","error":"Bucket not found","code":"NoSuchBucket"}',
+      });
+
+      const result = await uploadAvatarImage(pngBytes, 'image/png', 'user-1');
+
+      const created = calls.find((c) => c.url.endsWith('/storage/v1/bucket') && c.method === 'POST');
+      expect(created).toBeDefined();
+      expect(result.storedRef).toContain('storage:avatars-test-400/');
     });
 
     it('fails instead of pretending when the bucket cannot be created', async () => {

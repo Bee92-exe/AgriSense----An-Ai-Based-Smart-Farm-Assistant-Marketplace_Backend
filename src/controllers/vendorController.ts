@@ -2,6 +2,7 @@ import { Response } from 'express';
 import prisma from '../config/db';
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
+import { canonicalProductCategory } from '../lib/productCategory';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { toWireOrder } from './orderController';
 import { toWireProduct } from './productController';
@@ -186,7 +187,10 @@ export const addProduct = async (req: AuthRequest, res: Response): Promise<void>
     );
   }
 
-  const category = typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'seed';
+  const category =
+    typeof body.category === 'string' && body.category.trim()
+      ? canonicalProductCategory(body.category)
+      : 'seed';
   const price = parseMoney(body.price, 'price');
   const stockLevel = parseStock(body.stockLevel ?? body.stock ?? 0);
   const description = typeof body.description === 'string' ? body.description.trim() : null;
@@ -224,7 +228,9 @@ export const updateProduct = async (req: AuthRequest, res: Response): Promise<vo
   const data: Record<string, unknown> = {};
 
   if (typeof body.name === 'string' && body.name.trim()) data.name = body.name.trim();
-  if (typeof body.category === 'string' && body.category.trim()) data.category = body.category.trim();
+  if (typeof body.category === 'string' && body.category.trim()) {
+    data.category = canonicalProductCategory(body.category);
+  }
   if (body.price !== undefined) data.price = parseMoney(body.price, 'price');
   if (body.stockLevel !== undefined || body.stock !== undefined) {
     data.stockLevel = parseStock(body.stockLevel ?? body.stock);
