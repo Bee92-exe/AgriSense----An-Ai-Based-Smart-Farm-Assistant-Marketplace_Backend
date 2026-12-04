@@ -1,8 +1,16 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import zlib from 'node:zlib';
+import type { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 
-import { assertPublicHttpUrl, EgressBlockedError, requestPinned, resolvePublicUrl } from '../src/lib/egress';
+import {
+  assertPublicHttpUrl,
+  decodeBody,
+  EgressBlockedError,
+  requestPinned,
+  resolvePublicUrl,
+} from '../src/lib/egress';
 
 /**
  * The relay fetches a URL scraped from a publisher page, so this is the only
@@ -92,5 +100,89 @@ describe('requestPinned', () => {
     } finally {
       server.close();
     }
+  });
+});
+
+function collect(stream: Readable): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => parts.push(chunk));
+    stream.on('end', () => resolve(Buffer.concat(parts)));
+    stream.on('error', reject);
+  });
+}
+
+async function withServer(
+  handler: http.RequestListener,
+  run: (port: number) => Promise<void>,
+): Promise<void> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await run(port);
+  } finally {
+    server.close();
+  }
+}
+
+describe('requestPinned deadline', () => {
+  it('fires even while the publisher keeps sending', async () => {
+    // A byte every 40ms never leaves the socket idle, so an idle-based timeout
+    // would wait forever. The deadline is absolute.
+    await withServer(
+      (_request, response) => {
+        response.writeHead(200, { 'content-type': 'image/png' });
+        const drip = setInterval(() => response.write('x'), 40);
+        response.on('close', () => clearInterval(drip));
+      },
+      async (port) => {
+        const response = await requestPinned(
+          { url: new URL(`http://example.invalid:${port}/x.png`), address: '127.0.0.1', family: 4 },
+          { timeoutMs: 300 },
+        );
+        await expect(collect(response.stream)).rejects.toThrow();
+      },
+    );
+  });
+});
+
+describe('decodeBody', () => {
+  it('gunzips a compressed body so it is not relayed as an image', async () => {
+    const payload = Buffer.from('not really a png, but the bytes matter');
+    await withServer(
+      (_request, response) => {
+        response.writeHead(200, { 'content-type': 'image/png', 'content-encoding': 'gzip' });
+        response.end(zlib.gzipSync(payload));
+      },
+      async (port) => {
+        const response = await requestPinned({
+          url: new URL(`http://example.invalid:${port}/x.png`),
+          address: '127.0.0.1',
+          family: 4,
+        });
+        const body = decodeBody(response.stream, response.headers['content-encoding']);
+        expect(await collect(body)).toEqual(payload);
+      },
+    );
+  });
+
+  it('passes an unencoded body through untouched', async () => {
+    const payload = Buffer.from('plain bytes');
+    await withServer(
+      (_request, response) => {
+        response.writeHead(200, { 'content-type': 'image/png' });
+        response.end(payload);
+      },
+      async (port) => {
+        const response = await requestPinned({
+          url: new URL(`http://example.invalid:${port}/x.png`),
+          address: '127.0.0.1',
+          family: 4,
+        });
+        const body = decodeBody(response.stream, response.headers['content-encoding']);
+        expect(await collect(body)).toEqual(payload);
+      },
+    );
   });
 });

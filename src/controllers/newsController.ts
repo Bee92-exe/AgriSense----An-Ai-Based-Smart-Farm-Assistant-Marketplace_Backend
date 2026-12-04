@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db';
-import { requestPinned, resolvePublicUrl, type UpstreamResponse } from '../lib/egress';
+import { decodeBody, requestPinned, resolvePublicUrl, type UpstreamResponse } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
@@ -219,6 +219,8 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
         headers: {
           'User-Agent': USER_AGENT,
           Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+          // Ask for the bytes as they are; `node:http` will not decode for us.
+          'Accept-Encoding': 'identity',
         },
         timeoutMs: 8_000,
       });
@@ -251,22 +253,32 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
     throw new AppError(404, 'not_found', 'News image unavailable');
   }
 
+  // A compressed length says nothing about the decoded size, so the pre-check
+  // only applies when the body arrives as-is.
+  const encoded = Boolean(upstream.headers['content-encoding']);
   const declared = Number(upstream.headers['content-length'] ?? 0);
-  if (declared > MAX_BYTES) {
-    // Same reason: refuse without downloading the thing we just refused.
+  if (!encoded && declared > MAX_BYTES) {
+    // Refuse without downloading the thing we just refused.
     upstream.stream.destroy();
     throw new AppError(413, 'too_large', 'News image is too large');
   }
+
+  // `identity` was requested, but a publisher may compress anyway. Decoding
+  // here keeps gzip bytes from being relayed as an image.
+  const body = decodeBody(upstream.stream, upstream.headers['content-encoding']);
 
   // Read with a ceiling rather than buffering, so a publisher serving an endless
   // response cannot exhaust memory before the limit is applied.
   const chunks: Buffer[] = [];
   let total = 0;
   try {
-    for await (const chunk of upstream.stream) {
+    for await (const chunk of body) {
       const buffer = chunk as Buffer;
+      // Counted after decoding, so a small compressed body that expands is
+      // still capped.
       total += buffer.byteLength;
       if (total > MAX_BYTES) {
+        body.destroy();
         upstream.stream.destroy();
         throw new AppError(413, 'too_large', 'News image is too large');
       }

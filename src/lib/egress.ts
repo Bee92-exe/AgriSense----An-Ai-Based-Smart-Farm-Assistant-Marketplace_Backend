@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import zlib from 'node:zlib';
 import net from 'node:net';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Readable } from 'node:stream';
@@ -173,6 +174,15 @@ export function requestPinned(
   };
 
   return new Promise<UpstreamResponse>((resolve, reject) => {
+    // An absolute deadline, not `request.setTimeout`: that one only fires when
+    // the socket goes idle, so a publisher dripping a byte a second keeps the
+    // connection "active" and the request alive forever.
+    const deadline = setTimeout(() => {
+      request.destroy(new Error(`upstream deadline after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const settle = () => clearTimeout(deadline);
+
     const request = transport.get(
       url,
       {
@@ -181,6 +191,11 @@ export function requestPinned(
         lookup: lookupPinned as never,
       },
       (response) => {
+        // The deadline covers the body too, so it is cleared when the body is
+        // done rather than when the headers arrive.
+        response.on('end', settle);
+        response.on('close', settle);
+        response.on('error', settle);
         resolve({
           status: response.statusCode ?? 0,
           headers: response.headers,
@@ -189,9 +204,34 @@ export function requestPinned(
       },
     );
 
-    request.setTimeout(timeoutMs, () => {
-      request.destroy(new Error(`upstream timeout after ${timeoutMs}ms`));
+    request.on('error', (error) => {
+      settle();
+      reject(error);
     });
-    request.on('error', reject);
   });
+}
+
+/**
+ * Undoes `Content-Encoding` on an upstream body.
+ *
+ * `fetch` decoded gzip transparently; `node:http` hands back the raw bytes, so
+ * relaying a compressed picture without this would send gzip data labelled as
+ * an image. An unknown encoding is left alone rather than guessed at.
+ *
+ * The caller must not forward `content-encoding`, and must apply its size limit
+ * to the decoded stream — a small compressed body can expand a long way.
+ */
+export function decodeBody(stream: Readable, contentEncoding: unknown): Readable {
+  const encoding = String(contentEncoding ?? '').trim().toLowerCase();
+  switch (encoding) {
+    case 'gzip':
+    case 'x-gzip':
+      return stream.pipe(zlib.createGunzip());
+    case 'deflate':
+      return stream.pipe(zlib.createInflate());
+    case 'br':
+      return stream.pipe(zlib.createBrotliDecompress());
+    default:
+      return stream;
+  }
 }
