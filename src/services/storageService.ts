@@ -29,6 +29,10 @@ const MIME_BY_EXTENSION: Record<string, string> = {
  * The bytes are authoritative, so the type is read from the file signature and
  * the client's claim is only a fallback.
  */
+/// Every Supabase call is bounded: a stalled bucket lookup or upload would
+/// otherwise hold the request until the socket gives up.
+const STORAGE_TIMEOUT_MS = 15_000;
+
 export function sniffImageMime(buffer: Buffer, filename: string, claimed?: string): string {
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'image/jpeg';
@@ -382,6 +386,7 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
   };
   const inspect = await fetch(`${supabaseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`, {
     headers,
+    signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
   });
   const inspectDetail = inspect.ok ? '' : await inspect.text();
   // Supabase's storage API answers a missing bucket with HTTP 400 and a body
@@ -398,6 +403,7 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
       method: 'POST',
       headers,
       body: JSON.stringify({ id: bucket, name: bucket, public: true }),
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
     });
     if (!created.ok && created.status !== 409) {
       const detail = await created.text();
@@ -412,6 +418,7 @@ async function ensureAvatarBucket(supabaseUrl: string, serviceKey: string): Prom
         method: 'PUT',
         headers,
         body: JSON.stringify({ public: true }),
+        signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
       });
       if (!updated.ok) {
         const detail = await updated.text();
@@ -502,6 +509,7 @@ export async function uploadAvatarImage(
         'cache-control': 'public, max-age=3600',
       },
       body: bytes,
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
     },
   );
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isCompleteWebp } from '../src/lib/imageFormat';
+import { isCompleteWebp, readImageDimensions } from '../src/lib/imageFormat';
 
 /** A RIFF/WebP header whose declared length matches the buffer. */
 function webp(totalLength: number, declaredLength = totalLength): Buffer {
@@ -31,5 +31,49 @@ describe('isCompleteWebp', () => {
 
   it('rejects anything too short to hold a header', () => {
     expect(isCompleteWebp(Buffer.from('RIFF'))).toBe(false);
+  });
+});
+
+function pngHeader(width: number, height: number): Buffer {
+  const buffer = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer, 0);
+  buffer.writeUInt32BE(13, 8);
+  buffer.write('IHDR', 12, 'ascii');
+  buffer.writeUInt32BE(width, 16);
+  buffer.writeUInt32BE(height, 20);
+  return buffer;
+}
+
+function jpegHeader(width: number, height: number): Buffer {
+  const buffer = Buffer.alloc(20);
+  buffer[0] = 0xff;
+  buffer[1] = 0xd8; // SOI
+  buffer[2] = 0xff;
+  buffer[3] = 0xc0; // SOF0
+  buffer.writeUInt16BE(17, 4); // segment length
+  buffer[6] = 8; // precision
+  buffer.writeUInt16BE(height, 7);
+  buffer.writeUInt16BE(width, 9);
+  return buffer;
+}
+
+describe('readImageDimensions', () => {
+  it('reads a PNG header', () => {
+    expect(readImageDimensions(pngHeader(1024, 768))).toEqual({ width: 1024, height: 768 });
+  });
+
+  it('reads a JPEG start-of-frame', () => {
+    expect(readImageDimensions(jpegHeader(4032, 3024))).toEqual({ width: 4032, height: 3024 });
+  });
+
+  it('exposes a decompression bomb before it is decoded', () => {
+    // 30000 x 30000 is 900 MP — a few hundred KB compressed, gigabytes decoded.
+    const bomb = readImageDimensions(pngHeader(30000, 30000));
+    expect(bomb).not.toBeNull();
+    expect((bomb!.width * bomb!.height) > 24_000_000).toBe(true);
+  });
+
+  it('returns null for bytes it cannot read', () => {
+    expect(readImageDimensions(Buffer.alloc(40))).toBeNull();
   });
 });

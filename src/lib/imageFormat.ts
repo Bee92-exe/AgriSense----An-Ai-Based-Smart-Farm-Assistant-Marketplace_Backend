@@ -19,3 +19,51 @@ export function isCompleteWebp(buffer: Buffer): boolean {
   // Bytes 4..8 are the file length minus the 8 bytes of the RIFF header itself.
   return buffer.readUInt32LE(4) + 8 === buffer.length;
 }
+
+/**
+ * Width and height read from the header, without decoding.
+ *
+ * The 5 MB upload limit bounds the *file*, not the bitmap: a 5 MB PNG can
+ * declare 30000x30000 and expand to gigabytes in memory, so the dimensions have
+ * to be checked before a decoder is handed the bytes.
+ *
+ * Only the formats we decode are handled — WebP is never decoded here, so it
+ * cannot expand.
+ */
+export function readImageDimensions(buffer: Buffer): { width: number; height: number } | null {
+  // PNG: 8-byte signature, then the IHDR chunk carries width and height.
+  if (
+    buffer.length >= 24 &&
+    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer.toString('ascii', 12, 16) === 'IHDR'
+  ) {
+    return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+  }
+
+  // JPEG: walk the segments until a start-of-frame marker.
+  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 0xff) return null;
+      const marker = buffer[offset + 1];
+      // Standalone markers carry no length.
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      const length = buffer.readUInt16BE(offset + 2);
+      const isStartOfFrame =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isStartOfFrame) {
+        return { height: buffer.readUInt16BE(offset + 5), width: buffer.readUInt16BE(offset + 7) };
+      }
+      if (length < 2) return null;
+      offset += 2 + length;
+    }
+  }
+
+  return null;
+}
