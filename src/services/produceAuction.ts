@@ -107,12 +107,41 @@ export function startAuctionScheduler(intervalMs = 10_000): NodeJS.Timeout {
   return timer;
 }
 
-/** Used by the bid endpoint so a lot never accepts a bid after it is closed. */
-export function ensureBiddable(lot: { status: string; expiresAt: Date }, now: Date): void {
+/**
+ * Used by the bid endpoint so a lot never accepts a bid after it is closed.
+ *
+ * The window check is the important one: the settlement tick runs every ten
+ * seconds, so between the sixtieth second and the next tick a lot is still
+ * `ACTIVE` while it is already decided. Without this a bid arriving in that gap
+ * would reset the clock and steal a lot that had in fact been sold to the last
+ * bidder — the bid arrives after the promise the auction made to them.
+ */
+export function ensureBiddable(
+  lot: {
+    status: string;
+    expiresAt: Date;
+    bidClosesAt: Date | null;
+    currentBidderId: string | null;
+  },
+  now: Date,
+): void {
   if (lot.status !== 'ACTIVE') {
     throw new AppError(409, 'lot_closed', 'This lot is no longer in the auction', undefined, 'এই ফসলটি আর নিলামে নেই।');
   }
   if (lot.expiresAt.getTime() <= now.getTime()) {
     throw new AppError(409, 'lot_expired', 'This lot has expired', undefined, 'এই ফসলের নিলামের সময় শেষ।');
+  }
+  if (
+    lot.currentBidderId != null &&
+    lot.bidClosesAt != null &&
+    lot.bidClosesAt.getTime() <= now.getTime()
+  ) {
+    throw new AppError(
+      409,
+      'bid_window_closed',
+      'The bidding window for this lot has closed',
+      undefined,
+      'এই ফসলের দাম দেওয়ার সময় শেষ হয়েছে।',
+    );
   }
 }
