@@ -1,27 +1,10 @@
 import { Response } from 'express';
-import fs from 'fs';
-import path from 'path';
 import prisma from '../config/db';
 import { parseVoiceGender } from '../lib/voice';
 import { AppError } from '../lib/errors';
 import { publicUserSelect, toPublicUser } from '../lib/serializers';
+import { deleteAvatarImage, uploadAvatarImage } from '../services/storageService';
 import { AuthRequest } from '../middleware/authMiddleware';
-
-/**
- * Avatar files live outside `uploads/` on purpose.
- *
- * `uploads/` is rotated for temporary scan uploads (24 hours / 200 files), so a
- * profile photo kept there would vanish overnight and every account would fall
- * back to its initials. This directory is owned by the account lifecycle
- * instead: an avatar is replaced when a new one is uploaded.
- */
-export function avatarUploadsDir(): string {
-  const dir = path.resolve(__dirname, '../../avatar-uploads');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-const AVATAR_STORED_PREFIX = '/avatars/';
 
 /** 5 MB is generous for a face and small enough to stay inside one request. */
 const AVATAR_LIMIT_BYTES = 5 * 1024 * 1024;
@@ -44,20 +27,6 @@ function sniffImageType(buffer: Buffer): 'jpg' | 'png' | 'webp' | null {
     return 'webp';
   }
   return null;
-}
-
-/** Best-effort removal of the previous photo; never fails the new upload. */
-function removeStoredAvatar(stored: string | null | undefined): void {
-  if (!stored || !stored.startsWith(AVATAR_STORED_PREFIX)) return;
-  const dir = avatarUploadsDir();
-  const resolved = path.resolve(dir, path.basename(stored));
-  const prefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
-  if (!resolved.startsWith(prefix)) return;
-  try {
-    if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
-  } catch {
-    // A stale file is untidy, not an error worth failing the request for.
-  }
 }
 
 export const getMyProfile = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -157,16 +126,17 @@ export const updateMyProfile = async (req: AuthRequest, res: Response): Promise<
 /**
  * Stores a profile photo for the signed-in account.
  *
- * multer has already written the bytes to disk by the time this runs; the file
- * is sniffed, renamed to its real type and moved into the avatar directory so
- * the static mount serves it with the right content type.
+ * multer keeps the bytes in memory (they are at most 5 MB and are handed to
+ * object storage immediately, so a temp file would only be another thing to
+ * clean up). The type is read from the bytes, and the durable reference comes
+ * back from the storage service; the app receives the public URL built from it.
  */
 export const updateAvatar = async (req: AuthRequest, res: Response): Promise<void> => {
   const userId = req.user?.id;
   if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
 
   const file = req.file;
-  if (!file) {
+  if (!file || !file.buffer) {
     throw new AppError(400, 'validation_error', 'An image is required', [
       { field: 'image', message: 'An image is required' },
     ], 'একটি ছবি দিন।');
@@ -179,47 +149,60 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
       ], 'ছবির আকার ৫ মেগাবাইটের কম হতে হবে।');
     }
 
-    const bytes = fs.readFileSync(file.path);
-    const type = sniffImageType(bytes);
+    const type = sniffImageType(file.buffer);
     if (type === null) {
       throw new AppError(400, 'validation_error', 'Only JPEG, PNG or WebP images are accepted', [
         { field: 'image', message: 'Only JPEG, PNG or WebP images are accepted' },
       ], 'শুধু JPEG, PNG বা WebP ছবি নেওয়া হয়।');
     }
 
-    const filename = `${userId.replace(/-/g, '')}-${Date.now()}.${type}`;
-    const destination = path.join(avatarUploadsDir(), filename);
-    fs.renameSync(file.path, destination);
+    const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg';
+    const stored = await uploadAvatarImage(file.buffer, mime, userId);
 
     const previous = await prisma.user.findUnique({
       where: { id: userId },
       select: { avatarUrl: true },
     });
 
-    const user = await prisma.user.update({
-      where: { id: userId },
-      data: { avatarUrl: `${AVATAR_STORED_PREFIX}${filename}` },
-      select: publicUserSelect,
-    });
+    let user;
+    try {
+      user = await prisma.user.update({
+        where: { id: userId },
+        data: { avatarUrl: stored.storedRef },
+        select: publicUserSelect,
+      });
+    } catch (error) {
+      // The row still points at the old photo, so the object just written is
+      // unreachable; remove it instead of leaving it orphaned in the bucket.
+      await deleteAvatarImage(stored.storedRef);
+      throw error;
+    }
 
-    // Only once the new path is committed, so a failed write cannot leave the
-    // account pointing at a deleted file.
-    removeStoredAvatar(previous?.avatarUrl);
+    // Only once the new reference is committed, so a failed write cannot leave
+    // the account pointing at a deleted object.
+    await deleteAvatarImage(previous?.avatarUrl);
 
     res.status(200).json({
       success: true,
       message: 'Profile photo updated',
       user: toPublicUser(user),
     });
-  } finally {
-    // multer's temp path is gone after the rename; this only cleans up a file
-    // that failed validation.
-    if (fs.existsSync(file.path)) {
-      try {
-        fs.unlinkSync(file.path);
-      } catch {
-        // Best effort.
-      }
+  } catch (error) {
+    // A missing bucket is a configuration problem, not a bad request: say so
+    // with a 503 the app can report instead of a generic 500.
+    if (!(error instanceof AppError)) {
+      console.error(
+        '[users] avatar upload failed:',
+        error instanceof Error ? error.message : error,
+      );
+      throw new AppError(
+        503,
+        'storage_unavailable',
+        'The profile photo could not be stored',
+        undefined,
+        'ছবিটি সংরক্ষণ করা যায়নি। আবার চেষ্টা করুন।',
+      );
     }
+    throw error;
   }
 };

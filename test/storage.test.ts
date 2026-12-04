@@ -5,9 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { env } from '../src/config/env';
 import {
+  avatarPublicUrl,
   cleanupTempFile,
+  deleteAvatarImage,
   readUploadedFile,
   rotateLocalUploads,
+  uploadAvatarImage,
   uploadCropScanImage,
 } from '../src/services/storageService';
 
@@ -167,6 +170,85 @@ describe('storage path containment', () => {
       expect(rotateLocalUploads({ uploadsDir: path.join(dir, 'absent') })).toBe(0);
     });
   });
+
+/**
+ * Profile photos have a different lifecycle from scans: they are public and
+ * they outlive the request, so the reference in the database has to resolve
+ * without a signing call.
+ */
+describe('avatar storage', () => {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+  let dir: string;
+  let savedUrl: string | undefined;
+  let savedKey: string | undefined;
+
+  beforeEach(() => {
+    savedUrl = env.SUPABASE_URL;
+    savedKey = env.SUPABASE_SERVICE_ROLE_KEY;
+    env.SUPABASE_URL = undefined;
+    env.SUPABASE_SERVICE_ROLE_KEY = undefined;
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agrisense-avatar-'));
+  });
+
+  afterEach(() => {
+    env.SUPABASE_URL = savedUrl;
+    env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resolves a storage reference to a public object URL', () => {
+    env.SUPABASE_URL = 'https://project.supabase.co';
+
+    expect(avatarPublicUrl('storage:avatars/u1-1.png')).toBe(
+      'https://project.supabase.co/storage/v1/object/public/avatars/u1-1.png',
+    );
+  });
+
+  it('returns null rather than a broken URL when storage is not configured', () => {
+    // An account would fall back to its initials; a URL under `undefined` would
+    // render a broken image instead.
+    expect(avatarPublicUrl('storage:avatars/u1.png')).toBeNull();
+  });
+
+  it('keeps a development reference served by the local mount', () => {
+    expect(avatarPublicUrl('/avatars/u1.png')).toContain('/avatars/u1.png');
+  });
+
+  it('ignores a reference it does not recognise', () => {
+    expect(avatarPublicUrl('javascript:alert(1)')).toBeNull();
+    expect(avatarPublicUrl('storage:missing-slash')).toBeNull();
+    expect(avatarPublicUrl(null)).toBeNull();
+  });
+
+  it('writes the development fallback and reports its URL', async () => {
+    const result = await uploadAvatarImage(pngBytes, 'image/png', 'user-1', { dir });
+
+    expect(result.isRemote).toBe(false);
+    expect(result.storedRef).toMatch(/^\/avatars\//);
+    expect(fs.existsSync(path.join(dir, result.filename))).toBe(true);
+    expect(result.url).toContain(`/avatars/${result.filename}`);
+  });
+
+  it('refuses empty bytes', async () => {
+    await expect(uploadAvatarImage(Buffer.alloc(0), 'image/png', 'user-1', { dir })).rejects.toThrow(
+      /empty/i,
+    );
+  });
+
+  it('removes only the file it stored', async () => {
+    const result = await uploadAvatarImage(pngBytes, 'image/png', 'user-1', { dir });
+    fs.writeFileSync(path.join(dir, 'someone-else.png'), 'x');
+
+    expect(await deleteAvatarImage(result.storedRef, { dir })).toBe(true);
+    expect(fs.existsSync(path.join(dir, result.filename))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'someone-else.png'))).toBe(true);
+  });
+
+  it('does nothing for a reference that is not an avatar', async () => {
+    expect(await deleteAvatarImage(null, { dir })).toBe(false);
+    expect(await deleteAvatarImage('https://example.com/x.png', { dir })).toBe(false);
+  });
+});
 
   describe('uploadCropScanImage', () => {
     it('refuses a path outside the uploads directory', async () => {

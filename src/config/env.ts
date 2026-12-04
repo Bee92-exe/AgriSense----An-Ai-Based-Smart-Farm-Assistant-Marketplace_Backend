@@ -51,6 +51,10 @@ const envSchema = z.object({
   SUPABASE_ANON_KEY: z.string().optional(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional(),
   SUPABASE_STORAGE_BUCKET: z.string().default('crop-scans'),
+  /// Profile photos get their own bucket: unlike a scan they are shown to other
+  /// people (a vendor's shop, an expert's answer), so they are served from a
+  /// public object URL rather than a short-lived signed one.
+  SUPABASE_AVATAR_BUCKET: z.string().min(1).default('avatars'),
   WEATHER_API_KEY: z.string().optional(),
   WEATHER_CACHE_MINUTES: z.coerce.number().int().min(1).max(180).default(15),
   /// Comma-separated RSS URLs for the Krishi Barta ingest.

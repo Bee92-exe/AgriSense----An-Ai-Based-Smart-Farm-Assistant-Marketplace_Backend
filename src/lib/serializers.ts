@@ -1,15 +1,14 @@
 import type { Prisma } from '../generated/prisma/client';
-import { publicApiBase } from '../services/storageService';
+import { avatarPublicUrl } from '../services/storageService';
 
 /**
- * The avatar column holds a path (`/avatars/abc.jpg`), not a URL, so the same
- * row works behind localhost today and a real host later. The app needs an
- * absolute URL to hand to `Image.network`, so it is composed here.
+ * The avatar column holds a reference (`storage:avatars/abc.jpg` in production,
+ * `/avatars/abc.jpg` in development), not a URL, so the same row keeps working
+ * when the host or bucket changes. The app needs an absolute URL to hand to
+ * `Image.network`, so it is composed at the edge here.
  */
 function absoluteAvatar(stored: string | null | undefined): string | null {
-  if (!stored) return null;
-  if (stored.startsWith('http')) return stored;
-  return `${publicApiBase()}${stored.startsWith('/') ? '' : '/'}${stored}`;
+  return avatarPublicUrl(stored);
 }
 
 /**

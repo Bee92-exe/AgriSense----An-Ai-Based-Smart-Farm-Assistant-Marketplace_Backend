@@ -97,8 +97,9 @@ if (env.NODE_ENV !== 'production') {
 
 // Profile photos. Kept out of `uploads/` because that directory is rotated for
 // temporary scans; a photo deleted after a day would leave every account back
-// on its initials. Served only in development, like the scan fallback above —
-// a deployed server has no durable disk for them yet.
+// on its initials. This mount only serves the development fallback used when no
+// bucket credentials are set: production stores photos in a public Supabase
+// bucket and serves them from its public object URL instead.
 const avatarsDir = path.join(__dirname, '../avatar-uploads');
 if (!fs.existsSync(avatarsDir)) {
   fs.mkdirSync(avatarsDir, { recursive: true });
