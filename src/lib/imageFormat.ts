@@ -30,14 +30,31 @@ export function isCompleteWebp(buffer: Buffer): boolean {
  * Only the formats we decode are handled — WebP is never decoded here, so it
  * cannot expand.
  */
-export function readImageDimensions(buffer: Buffer): { width: number; height: number } | null {
+export type ImageDimensions = {
+  width: number;
+  height: number;
+  /// Bytes per pixel once decoded. A 16-bit RGBA PNG costs eight times what an
+  /// 8-bit RGB JPEG of the same dimensions does, so a pixel count alone is not
+  /// a memory estimate.
+  bytesPerPixel: number;
+};
+
+export function readImageDimensions(buffer: Buffer): ImageDimensions | null {
   // PNG: 8-byte signature, then the IHDR chunk carries width and height.
   if (
     buffer.length >= 24 &&
     buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
     buffer.toString('ascii', 12, 16) === 'IHDR'
   ) {
-    return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) };
+    const bitDepth = buffer[24] ?? 8;
+    const colourType = buffer[25] ?? 6;
+    // 0 grey, 2 RGB, 3 palette, 4 grey+alpha, 6 RGBA.
+    const channels = colourType === 2 ? 3 : colourType === 4 ? 2 : colourType === 6 ? 4 : 1;
+    return {
+      width: buffer.readUInt32BE(16),
+      height: buffer.readUInt32BE(20),
+      bytesPerPixel: Math.max(1, Math.ceil((channels * bitDepth) / 8)),
+    };
   }
 
   // JPEG: walk the segments until a start-of-frame marker.
@@ -69,7 +86,8 @@ export function readImageDimensions(buffer: Buffer): { width: number; height: nu
         // A zero height means the frame defers it to a later marker; treating
         // that as zero pixels would slip past any limit, so it is "unknown".
         if (height === 0 || width === 0) return null;
-        return { height, width };
+        // Jimp decodes JPEG to RGBA regardless of the file's components.
+        return { height, width, bytesPerPixel: 4 };
       }
       if (length < 2) return null;
       offset += 2 + length;

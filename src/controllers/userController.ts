@@ -11,9 +11,11 @@ import { AuthRequest } from '../middleware/authMiddleware';
 /** 5 MB is generous for a face and small enough to stay inside one request. */
 const AVATAR_LIMIT_BYTES = 5 * 1024 * 1024;
 
-/// 50 MP: above a 48 MP phone camera, the largest a farmer is likely to hand
-/// us, and below the point where decoding would exhaust the process.
-const MAX_AVATAR_PIXELS = 50_000_000;
+/// Ceiling on the decoded bitmap, not the pixel count: a 16-bit RGBA PNG costs
+/// eight bytes per pixel where an 8-bit JPEG costs four, so the same dimensions
+/// can be eight times the memory. 96 MiB leaves room for the request itself and
+/// the copy Jimp keeps while decoding on a 512 MiB instance.
+const MAX_AVATAR_DECODED_BYTES = 96 * 1024 * 1024;
 
 /**
  * The client's claimed MIME type is not evidence, and the file is served back
@@ -196,7 +198,8 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
       // the bytes to a decoder.
       const size = readImageDimensions(file.buffer);
       if (!size) throw unreadable;
-      if (size.width * size.height > MAX_AVATAR_PIXELS) {
+      const decodedBytes = size.width * size.height * size.bytesPerPixel;
+      if (decodedBytes > MAX_AVATAR_DECODED_BYTES) {
         // Its own message: "could not be read" is wrong for a photo that is
         // perfectly readable and merely too large to decode.
         throw new AppError(400, 'validation_error', 'That photo is too large — choose a smaller one', [
@@ -215,13 +218,16 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
     const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg';
     const stored = await uploadAvatarImage(file.buffer, mime, userId);
 
-    const previous = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { avatarUrl: true },
-    });
-
+    // Inside the rollback scope: a failure here would otherwise leave the object
+    // just uploaded orphaned in the bucket.
+    let previous: { avatarUrl: string | null } | null = null;
     let user;
     try {
+      previous = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { avatarUrl: true },
+      });
+
       user = await prisma.user.update({
         where: { id: userId },
         data: { avatarUrl: stored.storedRef },

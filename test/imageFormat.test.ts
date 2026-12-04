@@ -41,6 +41,8 @@ function pngHeader(width: number, height: number): Buffer {
   buffer.write('IHDR', 12, 'ascii');
   buffer.writeUInt32BE(width, 16);
   buffer.writeUInt32BE(height, 20);
+  buffer[24] = 8; // bit depth
+  buffer[25] = 6; // colour type: RGBA
   return buffer;
 }
 
@@ -59,30 +61,40 @@ function jpegHeader(width: number, height: number): Buffer {
 
 describe('readImageDimensions', () => {
   it('reads a PNG header', () => {
-    expect(readImageDimensions(pngHeader(1024, 768))).toEqual({ width: 1024, height: 768 });
+    expect(readImageDimensions(pngHeader(1024, 768))).toEqual({
+      width: 1024,
+      height: 768,
+      bytesPerPixel: 4,
+    });
   });
 
   it('reads a JPEG start-of-frame', () => {
-    expect(readImageDimensions(jpegHeader(4032, 3024))).toEqual({ width: 4032, height: 3024 });
+    expect(readImageDimensions(jpegHeader(4032, 3024))).toEqual({
+      width: 4032,
+      height: 3024,
+      bytesPerPixel: 4,
+    });
   });
 
   it('exposes a decompression bomb before it is decoded', () => {
     // 30000 x 30000 is 900 MP — a few hundred KB compressed, gigabytes decoded.
     const bomb = readImageDimensions(pngHeader(30000, 30000));
     expect(bomb).not.toBeNull();
-    expect((bomb!.width * bomb!.height) > 50_000_000).toBe(true);
+    expect(bomb!.width * bomb!.height * bomb!.bytesPerPixel).toBeGreaterThan(96 * 1024 * 1024);
   });
 
   it('accepts a 48 MP phone photo', () => {
     // 8000 x 6000 is a common phone camera; it must not be refused.
     const size = readImageDimensions(jpegHeader(8000, 6000));
-    expect(size).toEqual({ width: 8000, height: 6000 });
-    expect(size!.width * size!.height).toBeLessThanOrEqual(50_000_000);
+    expect(size).toEqual({ width: 8000, height: 6000, bytesPerPixel: 4 });
+    // 48 MP decodes to 183 MiB of RGBA, so it is refused for memory, not for
+    // being an unusual size.
+    expect(size!.width * size!.height * size!.bytesPerPixel).toBeGreaterThan(96 * 1024 * 1024);
   });
 
   it('reads through 0xFF fill bytes before a marker', () => {
     const padded = Buffer.concat([jpegHeader(8000, 6000).subarray(0, 2), Buffer.from([0xff, 0xff]), jpegHeader(8000, 6000).subarray(2)]);
-    expect(readImageDimensions(padded)).toEqual({ width: 8000, height: 6000 });
+    expect(readImageDimensions(padded)).toEqual({ width: 8000, height: 6000, bytesPerPixel: 4 });
   });
 
   it('treats a deferred (zero) height as unknown rather than zero pixels', () => {
