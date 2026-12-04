@@ -248,6 +248,116 @@ describe('avatar storage', () => {
     expect(await deleteAvatarImage(null, { dir })).toBe(false);
     expect(await deleteAvatarImage('https://example.com/x.png', { dir })).toBe(false);
   });
+
+  describe('with object storage configured', () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    let savedFetch: typeof globalThis.fetch;
+    let savedBucket: string;
+
+    // A fresh bucket name per test: the service caches the "bucket is ready"
+    // probe per bucket, exactly so a hot path does not re-check it every upload.
+    function fakeStorage(options: { bucketStatus?: number; uploadStatus?: number } = {}) {
+      calls.length = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, body: init?.body });
+
+        if (url.includes('/storage/v1/bucket/') && method === 'GET') {
+          return new Response('{"public":true}', {
+            status: options.bucketStatus ?? 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/storage/v1/bucket') && method === 'POST') {
+          return new Response('{}', { status: 200 });
+        }
+        if (url.includes('/storage/v1/object/')) {
+          return new Response('{}', { status: options.uploadStatus ?? 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+    }
+
+    beforeEach(() => {
+      savedFetch = globalThis.fetch;
+      savedBucket = env.SUPABASE_AVATAR_BUCKET;
+      env.SUPABASE_URL = 'https://project.supabase.co';
+      env.SUPABASE_SERVICE_ROLE_KEY = 'service-key';
+    });
+
+    afterEach(() => {
+      globalThis.fetch = savedFetch;
+      env.SUPABASE_AVATAR_BUCKET = savedBucket;
+    });
+
+    it('uploads to the configured bucket and returns a durable reference', async () => {
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-upload';
+      fakeStorage();
+
+      const result = await uploadAvatarImage(pngBytes, 'image/png', 'user-1');
+
+      expect(result.isRemote).toBe(true);
+      expect(result.storedRef).toBe(`storage:avatars-test-upload/avatars/${result.filename}`);
+      expect(result.url).toBe(
+        `https://project.supabase.co/storage/v1/object/public/avatars-test-upload/avatars/${result.filename}`,
+      );
+
+      const upload = calls.find((c) => c.method === 'POST' && c.url.includes('/object/'));
+      expect(upload).toBeDefined();
+      expect(upload!.url).toContain('/storage/v1/object/avatars-test-upload/');
+      expect((upload!.body as Buffer).equals(pngBytes)).toBe(true);
+    });
+
+    it('creates the bucket when it does not exist yet', async () => {
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-create';
+      fakeStorage({ bucketStatus: 404 });
+
+      const result = await uploadAvatarImage(pngBytes, 'image/png', 'user-1');
+
+      const created = calls.find((c) => c.url.endsWith('/storage/v1/bucket') && c.method === 'POST');
+      expect(created).toBeDefined();
+      expect(String(created!.body)).toContain('"public":true');
+      expect(result.storedRef).toContain('storage:avatars-test-create/');
+    });
+
+    it('fails instead of pretending when the bucket cannot be created', async () => {
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-broken';
+      fakeStorage({ bucketStatus: 404 });
+      const healthy = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/storage/v1/bucket') && init?.method === 'POST') {
+          return new Response('denied', { status: 403 });
+        }
+        return healthy(input as Request, init);
+      }) as typeof fetch;
+
+      await expect(uploadAvatarImage(pngBytes, 'image/png', 'user-1')).rejects.toThrow(
+        /could not be created/,
+      );
+    });
+
+    it('fails when the object upload is rejected', async () => {
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-rejected';
+      fakeStorage({ uploadStatus: 500 });
+
+      await expect(uploadAvatarImage(pngBytes, 'image/png', 'user-1')).rejects.toThrow(
+        /avatar upload failed/,
+      );
+    });
+
+    it('deletes the replaced object from the bucket', async () => {
+      // deleteAvatarImage reads the URL and key from the reference, so it needs
+      // no bucket probe.
+      env.SUPABASE_AVATAR_BUCKET = 'avatars-test-delete';
+      fakeStorage();
+
+      expect(await deleteAvatarImage('storage:avatars-test-delete/avatars/old.png')).toBe(true);
+      expect(calls[0].method).toBe('DELETE');
+      expect(calls[0].url).toContain('/object/avatars-test-delete/avatars/old.png');
+    });
+  });
 });
 
   describe('uploadCropScanImage', () => {
