@@ -56,19 +56,116 @@ export function parseRss(xml: string): RssItem[] {
 }
 
 /**
- * The curated feeds are general Bengali news, so an unfiltered ingest would bury
- * the draft queue under politics and sport. Only items that mention farming are
- * kept — and a human still approves every one of them.
+ * Krishi Barta relevance gate.
+ *
+ * The first version matched one flat keyword list as plain substrings, and it
+ * published politics and celebrity stories: `সার` (fertiliser) is a substring of
+ * `সারাদেশ` and `সংসার`, so `সাড়ে ৩ লাখ পরীক্ষার্থী` and a prime-minister story
+ * both scored as agriculture.
+ *
+ * Bangla agglutinates, so a bare word-boundary check is not the answer either:
+ * it would reject `ধানের` and `ধানক্ষেতে`. The gate therefore separates terms by
+ * how unambiguous they are.
+ *
+ * - STRONG terms are specific enough to trust as substrings (`কৃষি`, `আলু`,
+ *   `কীটনাশক`), except `ধান`, which is excluded inside `ধানমন্ডি`.
+ * - WEAK terms are ordinary words that only count alongside another signal
+ *   (`সার`, `জমি`, `রোগ`).
+ *
+ * A strong term in the TITLE may publish on its own. A strong term only in the
+ * body, or weak terms in both title and body, goes to the draft queue for a
+ * human. Everything else is rejected.
  */
-const AGRICULTURE_KEYWORDS = [
-  'কৃষি', 'কৃষক', 'ধান', 'আলু', 'টমেটো', 'সবজি', 'ফসল', 'ফলন', 'বীজ', 'সার',
-  'কীট', 'পোকা', 'রোগ', 'সেচ', 'বৃষ্টি', 'আবহাওয়া', 'বাগান', 'জমি', 'খামার',
-  'agriculture', 'farmer', 'crop', 'harvest', 'paddy', 'fertiliser', 'fertilizer',
+const STRONG_TERMS: RegExp[] = [
+  // `ধানমন্ডি`/`ধানমণ্ডি`/`ধানমণ্ডী` is a Dhaka neighbourhood, not paddy; all
+  // three spellings are in circulation.
+  /কৃষি/, /কৃষক/, /ধান(?!ম[নণ]্?[ডদ][িী])/, /আলু/, /টমেটো/, /সবজি/, /ফসল/, /ফলন/,
+  /বীজ/, /সেচ/, /কীটনাশক/, /বালাইনাশক/, /ইউরিয়া/, /জৈব সার/, /সারের দাম/,
+  /গম/, /ভুট্টা/, /পেঁয়াজ/, /মরিচ/, /বেগুন/, /পাট(?!া)/, /চাষ/, /খামার/,
+  // Livestock is written both joined and split (`গবাদিপশু` / `গবাদি পশু`), and
+  // the joined form alone silently rejected the split one — which is how the
+  // portal actually writes it.
+  /গবাদি\s*পশু/, /মুরগি/, /হাঁস/, /ট্রাক্টর/, /ক্ষেত/, /বাগান/, /ফলগাছ/,
+  /নারকেল/, /মাছ/, /দুধ/,
 ];
 
-export function isAgricultureRelated(...texts: Array<string | undefined>): boolean {
-  const haystack = texts.filter(Boolean).join(' ').toLowerCase();
-  return AGRICULTURE_KEYWORDS.some((keyword) => haystack.includes(keyword.toLowerCase()));
+const STRONG_ENGLISH =
+  /\b(agricultur\w*|farm\w*|crop\w*|harvest\w*|paddy|fertilis\w*|fertiliz\w*|irrigation|livestock|pest\w*|seed\w*|rice|wheat|potato\w*|vegetable\w*|orchard)\b/i;
+
+const WEAK_TERMS: RegExp[] = [
+  /সার/, /রোগ/, /জমি/, /আবহাওয়া/, /বৃষ্টি/, /বাজার/, /দাম/, /মাটি/, /পোকা/,
+];
+
+const BANGLA_LETTER = /[\u0980-\u09FF]/;
+/// The virama that joins consonants into a conjunct.
+const HASANTA = '\u09CD';
+
+/**
+ * A term only counts when it starts a word and does not run on into a longer
+ * conjunct.
+ *
+ * Bangla compounds glue words without a separator — `প্রধানমন্ত্রী` contains
+ * `ধান` — while suffixes attach just as tightly — `ধানের` must still match. So
+ * the check is "no Bengali letter immediately before the match", not a `\b`
+ * anchor, which would also accept `প্রধান`.
+ *
+ * The same reasoning applies at the end, and only there: a hasanta right after
+ * the match means the stem is the first half of a longer conjunct, so `ক্ষেত্র`
+ * (a general word for "field of activity") is not `ক্ষেত` (a paddy field) and
+ * `পাটাতন` is not `পাট`. Suffixes never begin with a hasanta, so `ধানের` and
+ * `ধানক্ষেতে` still match.
+ */
+function matchesWordStart(patterns: RegExp[], text: string): boolean {
+  for (const pattern of patterns) {
+    const scan = new RegExp(pattern.source, 'g');
+    let match: RegExpExecArray | null;
+    while ((match = scan.exec(text)) !== null) {
+      const before = match.index === 0 ? '' : text[match.index - 1];
+      const after = text[match.index + match[0].length];
+      if (after === HASANTA) continue;
+      if (!before || !BANGLA_LETTER.test(before)) return true;
+    }
+  }
+  return false;
+}
+
+export type AgricultureGate = 'auto' | 'review' | 'reject';
+
+export function classifyAgriculture(title: string, summary: string): AgricultureGate {
+  const heading = title ?? '';
+  const body = summary ?? '';
+
+  if (matchesWordStart(STRONG_TERMS, heading) || STRONG_ENGLISH.test(heading)) {
+    return 'auto';
+  }
+
+  const strongInBody =
+    matchesWordStart(STRONG_TERMS, body) || STRONG_ENGLISH.test(body);
+  const weakInTitle = WEAK_TERMS.filter((term) =>
+    matchesWordStart([term], heading),
+  ).length;
+  const weakInBody = WEAK_TERMS.filter((term) =>
+    matchesWordStart([term], body),
+  ).length;
+
+  if (strongInBody || (weakInTitle > 0 && weakInBody >= 2)) return 'review';
+  return 'reject';
+}
+
+/** Category the app badges the card with, read from the same text. */
+export function guessCategory(
+  title: string,
+  summary: string,
+): 'MARKET' | 'WEATHER' | 'PEST' | 'DISEASE' | 'ADVISORY' {
+  const text = `${title} ${summary}`;
+  // Same word-start rule as the gate: a bare substring match reads `দাম` inside
+  // `বাদাম` (peanut) as a price signal, which files a pest report under MARKET.
+  const any = (patterns: RegExp[]): boolean => matchesWordStart(patterns, text);
+  if (any([/দাম/, /বাজার/, /মূল্য/, /রপ্তানি/, /আমদানি/])) return 'MARKET';
+  if (any([/আবহাওয়া/, /বৃষ্টি/, /ঘূর্ণিঝড়/, /বন্যা/, /খরা/, /শৈত্য/, /তাপদাহ/])) return 'WEATHER';
+  if (any([/পোকা/, /কীট/, /মাছি/, /মাকড়/])) return 'PEST';
+  if (any([/রোগ/, /ভাইরাস/, /ব্লাস্ট/, /মড়ক/, /পচন/])) return 'DISEASE';
+  return 'ADVISORY';
 }
 
 /**

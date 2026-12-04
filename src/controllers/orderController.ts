@@ -213,10 +213,22 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
     });
 
     for (const item of items) {
-      await tx.product.update({
-        where: { id: item.productId },
+      // The preflight check above is for a useful error message. This guarded
+      // write is the actual concurrency check: a second checkout cannot drive
+      // stock below zero after both requests read the same starting quantity.
+      const reserved = await tx.product.updateMany({
+        where: { id: item.productId, stockLevel: { gte: item.quantity } },
         data: { stockLevel: { decrement: item.quantity } },
       });
+      if (reserved.count !== 1) {
+        throw new AppError(
+          409,
+          'insufficient_stock',
+          'Stock changed while placing the order',
+          undefined,
+          'অর্ডার করার সময় স্টক পরিবর্তিত হয়েছে। আবার চেষ্টা করুন।',
+        );
+      }
     }
 
     return tx.order.findUniqueOrThrow({ where: { id: order.id }, include: orderInclude });
@@ -279,7 +291,19 @@ export const cancelOrder = async (req: AuthRequest, res: Response): Promise<void
   }
 
   const updated = await prisma.$transaction(async (tx) => {
-    await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELLED' } });
+    const claimed = await tx.order.updateMany({
+      where: { id: order.id, userId, status: 'PENDING' },
+      data: { status: 'CANCELLED' },
+    });
+    if (claimed.count !== 1) {
+      throw new AppError(
+        409,
+        'invalid_transition',
+        'Only a pending order can be cancelled',
+        undefined,
+        'শুধু অপেক্ষমাণ অর্ডার বাতিল করা যায়।',
+      );
+    }
     await tx.orderEvent.create({ data: { orderId: order.id, status: 'CANCELLED' } });
     // Stock goes back: a cancelled order must not leave a phantom sale.
     for (const detail of order.details) {

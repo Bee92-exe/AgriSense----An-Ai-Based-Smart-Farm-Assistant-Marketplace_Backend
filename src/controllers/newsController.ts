@@ -1,10 +1,11 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db';
-import { env } from '../config/env';
+import { decodeBody, requestPinned, resolvePublicUrl, type UpstreamResponse } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
-import { isAgricultureRelated, parseRss, plainText } from '../services/rssService';
+import { startNewsIngest } from '../services/newsIngest';
+import { USER_AGENT } from '../services/newsScraper';
 
 /** The enum values the app can render; anything else is a client mistake. */
 const CATEGORIES = ['DISEASE', 'PEST', 'VIRUS', 'NUTRIENT_DEFICIENCY', 'WEATHER', 'MARKET', 'ADVISORY'] as const;
@@ -43,7 +44,7 @@ function toWire(item: {
   publishedAt: Date | null;
   imageUrls: string[];
   isUrgent: boolean;
-}, isRead: boolean) {
+}, isRead: boolean, isSaved = false) {
   return {
     id: item.id,
     title_bn: item.titleBn,
@@ -62,6 +63,7 @@ function toWire(item: {
     images: item.imageUrls,
     is_urgent: item.isUrgent,
     read: isRead,
+    saved: isSaved,
   };
 }
 
@@ -97,19 +99,28 @@ export const listNews = async (req: AuthRequest, res: Response): Promise<void> =
   ]);
 
   const readIds = new Set<string>();
+  const savedIds = new Set<string>();
   if (req.user?.id && items.length > 0) {
-    const reads = await prisma.newsRead.findMany({
-      where: { userId: req.user.id, newsId: { in: items.map((i) => i.id) } },
-      select: { newsId: true },
-    });
+    const ids = items.map((i) => i.id);
+    const [reads, saves] = await Promise.all([
+      prisma.newsRead.findMany({
+        where: { userId: req.user.id, newsId: { in: ids } },
+        select: { newsId: true },
+      }),
+      prisma.newsSave.findMany({
+        where: { userId: req.user.id, newsId: { in: ids } },
+        select: { newsId: true },
+      }),
+    ]);
     for (const read of reads) readIds.add(read.newsId);
+    for (const save of saves) savedIds.add(save.newsId);
   }
 
   res.status(200).json({
     success: true,
     page,
     total,
-    items: items.map((item) => toWire(item, readIds.has(item.id))),
+    items: items.map((item) => toWire(item, readIds.has(item.id), savedIds.has(item.id))),
   });
 };
 
@@ -119,13 +130,21 @@ export const getNews = async (req: AuthRequest, res: Response): Promise<void> =>
     throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
   }
 
-  const read = req.user?.id
-    ? await prisma.newsRead.findUnique({
-        where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
-      })
-    : null;
+  const [read, save] = req.user?.id
+    ? await Promise.all([
+        prisma.newsRead.findUnique({
+          where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
+        }),
+        prisma.newsSave.findUnique({
+          where: { newsId_userId: { newsId: item.id, userId: req.user.id } },
+        }),
+      ])
+    : [null, null];
 
-  res.status(200).json({ success: true, item: toWire(item, Boolean(read)) });
+  res.status(200).json({
+    success: true,
+    item: toWire(item, Boolean(read), Boolean(save)),
+  });
 };
 
 /** FR-46: idempotent read receipt. */
@@ -146,6 +165,215 @@ export const markNewsRead = async (req: AuthRequest, res: Response): Promise<voi
   });
 
   res.status(204).send();
+};
+
+/**
+ * GET /news/:id/image/:index — the publisher's picture, relayed through us.
+ *
+ * Not a hotlink, for two reasons: the app also runs on Flutter web, where an
+ * image without CORS headers cannot be decoded at all, and several publishers
+ * only answer a browser-shaped request. Only an image this item already stores
+ * can be fetched, so the client cannot turn this route into an open proxy.
+ */
+export const getNewsImage = async (req: AuthRequest, res: Response): Promise<void> => {
+  const index = Number(req.params.index);
+  const item = await prisma.newsItem.findUnique({
+    where: { id: String(req.params.id) },
+    select: { imageUrls: true, status: true },
+  });
+  // Draft and archived rows keep their pictures on the same public path, so the
+  // gate is here rather than in the router.
+  if (
+    !item ||
+    item.status !== 'PUBLISHED' ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= item.imageUrls.length
+  ) {
+    throw new AppError(404, 'not_found', 'News image not found');
+  }
+
+  const MAX_BYTES = 5 * 1024 * 1024;
+  const MAX_REDIRECTS = 3;
+
+  // The destination is an og:image scraped from a publisher page, so it is not
+  // ours. Every hop goes through the egress policy, and the socket is pinned to
+  // the address that policy approved — `fetch` would resolve the name again and
+  // a DNS answer that changed in between would reach a blocked address.
+  let target = item.imageUrls[index];
+  let upstream: UpstreamResponse | null = null;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let resolved;
+    try {
+      resolved = await resolvePublicUrl(target);
+    } catch {
+      // A destination outside the policy is treated as an unavailable picture:
+      // the reader sees no image, and the API never touches the address.
+      throw new AppError(404, 'not_found', 'News image unavailable');
+    }
+
+    let response: UpstreamResponse;
+    try {
+      response = await requestPinned(resolved, {
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8',
+          // Ask for the bytes as they are; `node:http` will not decode for us.
+          'Accept-Encoding': 'identity',
+        },
+        timeoutMs: 8_000,
+      });
+    } catch {
+      throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
+    }
+
+    const location = response.headers.location;
+    if (response.status >= 300 && response.status < 400 && location) {
+      // Following a redirect without draining the body leaves the publisher's
+      // response streaming into a connection nobody reads.
+      response.stream.destroy();
+      target = new URL(location, resolved.url).toString();
+      continue;
+    }
+
+    upstream = response;
+    break;
+  }
+
+  if (!upstream) {
+    throw new AppError(502, 'upstream_unreachable', 'Image source redirected too many times');
+  }
+
+  const contentType = String(upstream.headers['content-type'] ?? '');
+  // Some publishers answer a challenge page with 200 and text/html. Treating
+  // that as "no picture" keeps a bot wall out of the article layout.
+  if (upstream.status < 200 || upstream.status >= 300 || !contentType.startsWith('image/')) {
+    upstream.stream.destroy();
+    throw new AppError(404, 'not_found', 'News image unavailable');
+  }
+
+  // A compressed length says nothing about the decoded size, so the pre-check
+  // only applies when the body arrives as-is.
+  const encoded = Boolean(upstream.headers['content-encoding']);
+  const declared = Number(upstream.headers['content-length'] ?? 0);
+  if (!encoded && declared > MAX_BYTES) {
+    // Refuse without downloading the thing we just refused.
+    upstream.stream.destroy();
+    throw new AppError(413, 'too_large', 'News image is too large');
+  }
+
+  // `identity` was requested, but a publisher may compress anyway. Decoding
+  // here keeps gzip bytes from being relayed as an image.
+  const body = decodeBody(upstream.stream, upstream.headers['content-encoding']);
+
+  // Read with a ceiling rather than buffering, so a publisher serving an endless
+  // response cannot exhaust memory before the limit is applied.
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of body) {
+      const buffer = chunk as Buffer;
+      // Counted after decoding, so a small compressed body that expands is
+      // still capped.
+      total += buffer.byteLength;
+      if (total > MAX_BYTES) {
+        body.destroy();
+        upstream.stream.destroy();
+        throw new AppError(413, 'too_large', 'News image is too large');
+      }
+      chunks.push(buffer);
+    }
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(502, 'upstream_unreachable', 'Image source unreachable');
+  }
+
+  res.setHeader('Content-Type', contentType);
+  // An hour rather than a day: the handler already refuses an archived item, but
+  // a cached copy would keep its picture public for the whole TTL.
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.status(200).send(Buffer.concat(chunks));
+};
+
+/**
+ * POST /news/:id/save — an idempotent bookmark.
+ *
+ * The save lives on the account rather than the device, so an item kept on one
+ * phone is still there after signing in on another.
+ */
+export const saveNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+  const newsId = String(req.params.id);
+
+  const item = await prisma.newsItem.findUnique({
+    where: { id: newsId },
+    select: { status: true },
+  });
+  // The item may have been archived after the farmer opened it. Refusing is
+  // clearer than a saved row that no longer has a page behind it.
+  if (!item || item.status !== 'PUBLISHED') {
+    throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
+  }
+
+  await prisma.newsSave.upsert({
+    where: { newsId_userId: { newsId, userId } },
+    create: { newsId, userId },
+    // Saving an already-saved item must not push it back to the top of the list.
+    update: {},
+  });
+
+  res.status(204).send();
+};
+
+/** DELETE /news/:id/save — idempotent, and silent for an item never saved. */
+export const unsaveNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+
+  await prisma.newsSave.deleteMany({ where: { newsId: String(req.params.id), userId } });
+
+  res.status(204).send();
+};
+
+/** GET /news/saved — the farmer's bookmarks, most recently saved first. */
+export const listSavedNews = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) throw new AppError(401, 'unauthenticated', 'Authentication required');
+
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
+  // Filtered through the relation, so an item archived after it was saved drops
+  // out of the list instead of opening a page that 404s.
+  const where = { userId, news: { status: 'PUBLISHED' as const } };
+
+  const [saves, total] = await Promise.all([
+    prisma.newsSave.findMany({
+      where,
+      orderBy: { savedAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+      include: { news: true },
+    }),
+    prisma.newsSave.count({ where }),
+  ]);
+
+  const ids = saves.map((save) => save.newsId);
+  const reads = ids.length
+    ? await prisma.newsRead.findMany({
+        where: { userId, newsId: { in: ids } },
+        select: { newsId: true },
+      })
+    : [];
+  const readIds = new Set(reads.map((read) => read.newsId));
+
+  res.status(200).json({
+    success: true,
+    page,
+    total,
+    items: saves.map((save) => toWire(save.news, readIds.has(save.newsId), true)),
+  });
 };
 
 /**
@@ -244,77 +472,18 @@ export const createNews = async (req: AuthRequest, res: Response): Promise<void>
 };
 
 /**
- * Pulls the configured feeds and stores new items as DRAFTS.
+ * Starts a pull of the configured feeds and returns without waiting.
  *
- * Nothing here publishes: an RSS feed is not a verified source, and a farmer
- * acting on an unmoderated headline is exactly the failure this table exists to
- * prevent.
+ * The scraper is throttled on purpose, so a full run can take half a minute and
+ * would sit close to an HTTP timeout. The work is idempotent and logged, so the
+ * admin is told it started (202) rather than being made to hold the request
+ * open. A strong agriculture term in the title still publishes immediately;
+ * everything else lands in the draft queue for a human.
  */
 export const ingestNews = async (_req: AuthRequest, res: Response): Promise<void> => {
-  const feeds = env.RSS_FEEDS.split(',')
-    .map((feed) => feed.trim())
-    .filter(Boolean);
-
-  if (feeds.length === 0) {
-    throw new AppError(
-      503,
-      'rss_not_configured',
-      'RSS_FEEDS is empty',
-      undefined,
-      'কোনো সংবাদ উৎস এখনো যুক্ত হয়নি।',
-    );
-  }
-
-  let created = 0;
-  let skipped = 0;
-  let filtered = 0;
-
-  for (const feed of feeds) {
-    let xml = '';
-    try {
-      const response = await fetch(feed, { headers: { Accept: 'application/rss+xml, application/xml' } });
-      if (!response.ok) continue;
-      xml = await response.text();
-    } catch {
-      continue;
-    }
-
-    const parsed = parseRss(xml);
-    const host = (() => {
-      try {
-        return new URL(feed).host;
-      } catch {
-        return feed;
-      }
-    })();
-
-    for (const item of parsed) {
-      // General news feeds carry plenty of politics and sport; a draft queue
-      // full of it is useless to an admin.
-      if (!isAgricultureRelated(item.title, item.summary)) {
-        filtered += 1;
-        continue;
-      }
-      const externalId = `rss:${item.link}`.slice(0, 290);
-      const existing = await prisma.newsItem.findUnique({ where: { externalId }, select: { id: true } });
-      if (existing) {
-        skipped += 1;
-        continue;
-      }
-      await prisma.newsItem.create({
-        data: {
-          titleBn: plainText(item.title).slice(0, 190),
-          summaryBn: plainText(item.summary).slice(0, 2000),
-          sourceName: host,
-          sourceUrl: item.link,
-          externalId,
-          status: 'DRAFT',
-          publishedAt: item.publishedAt,
-        },
-      });
-      created += 1;
-    }
-  }
-
-  res.status(200).json({ success: true, created, skipped, filtered, feeds: feeds.length });
+  const started = startNewsIngest('manual');
+  res.status(202).json({
+    success: true,
+    status: started ? 'started' : 'already_running',
+  });
 };

@@ -2,14 +2,24 @@ import { Router } from 'express';
 import {
   createNews,
   getNews,
+  getNewsImage,
   getNewsProducts,
   ingestNews,
   listNews,
+  listSavedNews,
   markNewsRead,
+  saveNews,
+  unsaveNews,
 } from '../controllers/newsController';
 import { authenticateToken, requireActiveAccount, requireRole } from '../middleware/authMiddleware';
 
 const router = Router();
+
+// The picture is loaded by the image widget, which cannot attach our bearer
+// token — and on web a cross-origin request with one would fail its preflight.
+// This single route is therefore public; it only ever serves an image already
+// stored on a published item, so it cannot be used to read anything else.
+router.get('/:id/image/:index', getNewsImage);
 
 router.use(authenticateToken, requireActiveAccount);
 
@@ -19,6 +29,10 @@ router.post('/ingest', requireRole('ADMIN'), ingestNews);
 router.post('/', requireRole('ADMIN', 'EXPERT'), createNews);
 
 router.get('/', listNews);
+// Before `/:id`, so the literal path is never read as an id.
+router.get('/saved', listSavedNews);
+router.post('/:id/save', saveNews);
+router.delete('/:id/save', unsaveNews);
 router.get('/:id/products', getNewsProducts);
 router.post('/:id/read', markNewsRead);
 router.get('/:id', getNews);

@@ -119,6 +119,7 @@ model User {
   adminAuditLogs      AdminAuditLog[]      @relation("AdminAuditActor")
   newsAuthored        NewsItem[]           @relation("NewsAuthor")
   newsReads           NewsRead[]           @relation("NewsReader")
+  newsSaves           NewsSave[]           @relation("NewsSaver")
 
   // Community surfaces (expert articles, questions, consultations)
   articleLikes    ArticleLike[]         @relation("ArticleLikes")
@@ -443,9 +444,10 @@ model NewsItem {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
-  authorId String?    @db.Uuid
-  author   User?      @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
-  reads    NewsRead[]
+  authorId          String?      @db.Uuid
+  author            User?        @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  reads             NewsRead[]
+  saves             NewsSave[]
 
   @@index([status, publishedAt])
   @@index([category])
@@ -465,6 +467,20 @@ model NewsRead {
   @@index([userId])
 }
 
+/// A farmer's bookmark. Separate from NewsRead: reading is automatic and drives
+/// the unread dot, saving is a deliberate "read this again later", and the two
+/// lists are shown in different places. The id pair makes saving idempotent.
+model NewsSave {
+  newsId  String   @db.Uuid
+  news    NewsItem @relation(fields: [newsId], references: [id], onDelete: Cascade)
+  userId  String   @db.Uuid
+  user    User     @relation("NewsSaver", fields: [userId], references: [id], onDelete: Cascade)
+  savedAt DateTime @default(now())
+
+  @@id([newsId, userId])
+  @@index([userId, savedAt])
+}
+
 // ------------------------------------------
 // RAG knowledge chunks
 // ------------------------------------------
@@ -472,13 +488,16 @@ model NewsRead {
 /// Source-grounded advisory chunks. The embedding is managed by raw SQL
 /// because Prisma does not yet model pgvector columns as insertable fields.
 model KnowledgeChunk {
-  id        String                      @id @default(uuid()) @db.Uuid
-  chunkId   String                      @unique @map("chunk_id") @db.VarChar(100)
-  crop      String                      @db.VarChar(80)
-  disease   String                      @db.VarChar(160)
-  diseaseId String?                     @map("disease_id") @db.VarChar(80)
-  diseaseBn String                      @map("disease_bn") @db.VarChar(160)
-  content   String                      @db.Text
+  /// `dbgenerated`, not `uuid()`: the default is hand-written SQL in the RAG
+  /// migration, and `uuid()` makes Prisma treat the database default as drift
+  /// and drop it — which breaks `seed:knowledge`, whose INSERT omits `id`.
+  id        String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chunkId   String                 @unique @map("chunk_id") @db.VarChar(100)
+  crop      String                 @db.VarChar(80)
+  disease   String                 @db.VarChar(160)
+  diseaseId String?                @map("disease_id") @db.VarChar(80)
+  diseaseBn String                 @map("disease_bn") @db.VarChar(160)
+  content   String                 @db.Text
   metadata  Json?
   embedding Unsupported("vector(768)")?
   createdAt DateTime                    @default(now()) @map("created_at")

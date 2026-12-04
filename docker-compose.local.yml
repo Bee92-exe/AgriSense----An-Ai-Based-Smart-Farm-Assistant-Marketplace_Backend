@@ -1,0 +1,34 @@
+# Local development override. Not used by `docker compose up` on its own — pass it
+# explicitly, and name the sidecar so the api container is not started with it:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d tts
+#
+# `up -d` without the service name starts `api` too, which publishes host port
+# 3000 — the same port `npm run dev` binds. The two cannot run together, and the
+# point of this file is the host-side API reaching the containerised sidecar.
+#
+# The base file deliberately publishes no port for the sidecar: only the api
+# container is meant to reach it. That is right for a deployment, and wrong for
+# local work, where the API often runs on the host (npm run dev) instead of in
+# the container. Without this, a host-side API pointing at
+# BANGLA_TTS_URL=http://127.0.0.1:5050 gets ECONNREFUSED and silently falls back
+# to Google TTS (or to no speech at all, when that key is unset).
+#
+# Two things are needed together, which is why this file exists rather than one
+# port line in the base file:
+#
+#   1. A published port. Docker refuses to publish a port for a container that
+#      is only on an `internal` network (the binding lands in HostConfig but
+#      never in NetworkSettings.Ports), so the sidecar also joins `default`.
+#   2. Binding to 127.0.0.1 rather than 0.0.0.0, so even in development the
+#      sidecar is not reachable from the network.
+#
+# The sidecar regains outbound egress locally as a result. That is the trade
+# for host access; it does not change what a deployment runs.
+services:
+  tts:
+    networks:
+      - default
+      - ttsnet
+    ports:
+      - '127.0.0.1:5050:5050'

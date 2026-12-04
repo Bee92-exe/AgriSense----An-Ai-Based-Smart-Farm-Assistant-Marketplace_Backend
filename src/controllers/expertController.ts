@@ -592,7 +592,10 @@ export const approveNews = async (req: AuthRequest, res: Response): Promise<void
     where: { id },
     data: {
       status: 'PUBLISHED',
-      publishedAt: new Date(),
+      // Keep the story's own date. Stamping the approval time makes a draft that
+      // sat in the queue for a week look like it was published today, which is
+      // exactly what the ingest age cutoff exists to prevent.
+      publishedAt: existing.publishedAt ?? new Date(),
       isUrgent: urgent,
       verifiedBy: expertUser?.name ?? expert.specialization,
     },
