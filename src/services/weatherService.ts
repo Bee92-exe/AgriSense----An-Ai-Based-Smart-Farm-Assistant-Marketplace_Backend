@@ -223,8 +223,27 @@ function deriveAlerts(forecast: WeatherDayPayload[]): WeatherAlertPayload[] {
   return alerts;
 }
 
+/**
+ * Deadline for one weather provider request, body included.
+ *
+ * `fetch` has no deadline of its own: undici's defaults are 300 seconds for the
+ * headers and another 300 for the body, so a provider that accepts the
+ * connection and then goes quiet holds the caller open for minutes. Crop advice
+ * awaits this call before ranking, and its weather-free fallback only runs once
+ * the call settles — so without a bound the farmer waits past the client's own
+ * timeout and gets an error instead of soil-based advice.
+ *
+ * Eight seconds is comfortably longer than the provider's normal response and
+ * short enough that the fallback still arrives inside a request.
+ */
+const WEATHER_REQUEST_TIMEOUT_MS = 8_000;
+
 async function getJson(url: string): Promise<Record<string, unknown>> {
-  const response = await fetch(url);
+  // The signal aborts the body read too, so `response.json()` below is bounded
+  // by the same deadline as the connection.
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(WEATHER_REQUEST_TIMEOUT_MS),
+  });
   if (response.status === 401) {
     throw new AppError(
       503,
