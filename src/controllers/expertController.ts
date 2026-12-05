@@ -8,6 +8,7 @@ import {
   pickChannel,
   toWireCallRequest,
 } from '../services/callRequests';
+import { notify } from '../services/notifications';
 import { resolveCropScanImage } from '../services/storageService';
 
 /**
@@ -987,6 +988,15 @@ export const answerQuestion = async (req: AuthRequest, res: Response): Promise<v
     where: { id },
     data: { reply, expertId: expert.id, status: 'ANSWERED', answeredAt: new Date() },
     include: questionInclude,
+  });
+
+  // The farmer asked a person, so the answer reaches their bell even if they
+  // have closed the question screen.
+  await notify({
+    userId: updated.farmerId,
+    kind: 'question',
+    titleBn: 'আপনার প্রশ্নের উত্তর এসেছে',
+    bodyBn: `বিশেষজ্ঞ উত্তর দিয়েছেন: ${reply.slice(0, 120)}`,
   });
 
   res.status(200).json({ success: true, question: toWireQuestion(updated) });

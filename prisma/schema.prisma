@@ -134,6 +134,9 @@ model User {
   callRequestsMade     CallRequest[] @relation("CallRequester")
   callRequestsReceived CallRequest[] @relation("CallTarget")
 
+  /// The bell's rows: who was told what, and whether they have seen it.
+  notifications Notification[]
+
   @@index([role])
   @@index([status])
 }
@@ -929,4 +932,28 @@ model CallRequest {
 
   @@index([targetId, status])
   @@index([requesterId, status])
+}
+
+/// One entry in an account's bell.
+///
+/// Deliberately narrow: a short Bangla line and a kind, not a serialised domain
+/// object. The app opens the screen the kind names, and the row that caused it
+/// stays the source of truth — so changing an order's status never has to edit
+/// an old notification.
+model Notification {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// `call_request | order | question | diagnosis`
+  kind    String @db.VarChar(30)
+  titleBn String @db.VarChar(180)
+  bodyBn  String @db.Text
+
+  /// Null until the account opens the bell and sees it.
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
 }

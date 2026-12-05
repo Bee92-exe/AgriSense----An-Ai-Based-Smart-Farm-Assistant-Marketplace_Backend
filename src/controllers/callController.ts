@@ -36,9 +36,18 @@ export const createCall = async (req: AuthRequest, res: Response): Promise<void>
     throw new AppError(400, 'validation_error', 'A target account is required');
   }
   const requestedContext = typeof body.context === 'string' ? body.context.trim() : '';
-  const context: CallContext = (CALL_CONTEXTS as readonly string[]).includes(requestedContext)
-    ? (requestedContext as CallContext)
-    : 'customer';
+  // No silent default: "customer" was a guess that let a caller post a bare body
+  // and land in whichever list the fallback named.
+  if (!(CALL_CONTEXTS as readonly string[]).includes(requestedContext)) {
+    throw new AppError(
+      400,
+      'validation_error',
+      `context must be one of ${CALL_CONTEXTS.join(', ')}`,
+      [{ field: 'context', message: 'Unknown context', message_bn: 'সংশ্লিষ্ট ধরনটি সঠিক নয়।' }],
+      'সংশ্লিষ্ট ধরনটি সঠিক নয়।',
+    );
+  }
+  const context = requestedContext as CallContext;
 
   const created = await createCallRequest({
     requesterId,

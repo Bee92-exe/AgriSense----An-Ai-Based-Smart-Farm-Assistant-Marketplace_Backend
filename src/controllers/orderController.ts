@@ -4,6 +4,7 @@ import prisma from '../config/db';
 import { AppError } from '../lib/errors';
 import { isVendorVerified } from '../lib/serializers';
 import type { AuthRequest } from '../middleware/authMiddleware';
+import { notify } from '../services/notifications';
 
 /**
  * Orders.
@@ -235,6 +236,23 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
 
     return tx.order.findUniqueOrThrow({ where: { id: order.id }, include: orderInclude });
   });
+
+  // The vendor's bell is how a shop learns about an order, since nothing is
+  // pushed and the dashboard is not always open.
+  if (vendorId) {
+    const shop = await prisma.vendor.findUnique({
+      where: { id: vendorId },
+      select: { userId: true },
+    });
+    if (shop) {
+      await notify({
+        userId: shop.userId,
+        kind: 'order',
+        titleBn: 'নতুন অর্ডার এসেছে',
+        bodyBn: `অর্ডার ${created.orderNo ?? ''} — ৳${Math.round(totalAmount)}`,
+      });
+    }
+  }
 
   res.status(201).json({ success: true, order: toWireOrder(created) });
 };

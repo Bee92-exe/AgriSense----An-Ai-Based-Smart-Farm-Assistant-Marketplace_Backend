@@ -18,6 +18,7 @@ import expertRoutes, { articleRouter, questionRouter } from './routes/expertRout
 import aiRoutes from './routes/aiRoutes';
 import adminRoutes from './routes/adminRoutes';
 import callRoutes from './routes/callRoutes';
+import notificationRoutes from './routes/notificationRoutes';
 import newsRoutes from './routes/newsRoutes';
 import { orderRouter, vendorRatingRouter } from './routes/orderRoutes';
 import weatherRoutes from './routes/weatherRoutes';
@@ -127,6 +128,7 @@ app.use('/api/ai', aiRoutes);
 app.use('/api/voice', aiRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/calls', callRoutes);
+app.use('/api/notifications', notificationRoutes);
 app.use('/api/orders', orderRouter);
 app.use('/api/vendors', vendorRatingRouter);
 app.use('/api/vendors', publicVendorRouter);

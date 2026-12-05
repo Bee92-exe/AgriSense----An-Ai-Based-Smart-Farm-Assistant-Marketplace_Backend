@@ -494,3 +494,78 @@ export const ingestNews = async (_req: AuthRequest, res: Response): Promise<void
     status: started ? 'started' : 'already_running',
   });
 };
+
+/** Only the five characters that would break the document, not HTML encoding. */
+function xmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * GET /news/feed.xml — the published stories as a real RSS 2.0 feed.
+ *
+ * Krishi Barta publishes no feed of its own, so the only way to read it is a
+ * crawl. That crawl is throttled and runs once a day, which is fine for this
+ * app but useless to anything else that speaks RSS. This endpoint serves what
+ * the crawl already stored, agriculture-only and already gated, so the same
+ * stories are available to a feed reader without a second request to the
+ * publisher.
+ *
+ * Public on purpose, like the image route: a feed reader cannot attach a bearer
+ * token. It only exposes items that are published and not taken down.
+ */
+export const newsFeed = async (_req: Request, res: Response): Promise<void> => {
+  const items = await prisma.newsItem.findMany({
+    where: { status: 'PUBLISHED', hidden: false },
+    orderBy: { publishedAt: 'desc' },
+    take: 40,
+  });
+
+  const entries = items
+    .map((item) => {
+      const link = item.sourceUrl ?? '';
+      const image = item.imageUrls.find((url) => /^https?:\/\//i.test(url));
+      const published = (item.publishedAt ?? new Date(0)).toUTCString();
+      return [
+        '    <item>',
+        `      <title>${xmlText(item.titleBn)}</title>`,
+        `      <description>${xmlText(item.summaryBn)}</description>`,
+        link ? `      <link>${xmlText(link)}</link>` : '',
+        `      <guid isPermaLink="false">${xmlText(item.id)}</guid>`,
+        `      <pubDate>${published}</pubDate>`,
+        `      <category>${xmlText(item.category)}</category>`,
+        image
+          ? `      <enclosure url="${xmlText(image)}" type="image/jpeg" length="0" />`
+          : '',
+        '    </item>',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n');
+
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0">',
+    '  <channel>',
+    '    <title>AgriSense কৃষি বার্তা</title>',
+    '    <link>/news</link>',
+    '    <description>কৃষি ও কৃষকের জন্য বাছাই করা সংবাদ</description>',
+    '    <language>bn</language>',
+    `    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>`,
+    entries,
+    '  </channel>',
+    '</rss>',
+    '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  res.set('Content-Type', 'application/rss+xml; charset=utf-8');
+  res.set('Cache-Control', 'public, max-age=900');
+  res.status(200).send(xml);
+};

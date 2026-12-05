@@ -8,6 +8,7 @@ import {
   listNews,
   listSavedNews,
   markNewsRead,
+  newsFeed,
   saveNews,
   unsaveNews,
 } from '../controllers/newsController';
@@ -20,6 +21,10 @@ const router = Router();
 // This single route is therefore public; it only ever serves an image already
 // stored on a published item, so it cannot be used to read anything else.
 router.get('/:id/image/:index', getNewsImage);
+
+// The same reason: a feed reader has no bearer token. Only published,
+// unhidden stories are in it.
+router.get('/feed.xml', newsFeed);
 
 router.use(authenticateToken, requireActiveAccount);
 

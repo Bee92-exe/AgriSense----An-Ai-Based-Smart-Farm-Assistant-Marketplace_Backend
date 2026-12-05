@@ -8,6 +8,7 @@ import {
   pickChannel,
   toWireCallRequest,
 } from '../services/callRequests';
+import { notify } from '../services/notifications';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { toWireOrder } from './orderController';
 import { toWireProduct } from './productController';
@@ -20,6 +21,17 @@ import { toWireProduct } from './productController';
  * lookup can edit another shop's catalogue, which is exactly the bug this file
  * used to have.
  */
+
+/// How an order status reads to a farmer. The notification names the new state,
+/// and the app's own labels are not reachable from the server.
+const ORDER_STATUS_BN: Record<string, string> = {
+  PENDING: 'অপেক্ষায় আছে',
+  CONFIRMED: 'নিশ্চিত হয়েছে',
+  SHIPPED: 'পাঠানো হয়েছে',
+  DELIVERED: 'পৌঁছে গেছে',
+  REJECTED: 'বাতিল হয়েছে',
+  CANCELLED: 'বাতিল হয়েছে',
+};
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -371,6 +383,15 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response): Promis
       where: { id: order.id },
       include: { ...orderInclude, user: { select: { name: true, mobileNumber: true } } },
     });
+  });
+
+  // A status change is the only thing the farmer is waiting on, so it goes to
+  // their bell rather than sitting on a screen they have to reopen.
+  await notify({
+    userId: updated.userId,
+    kind: 'order',
+    titleBn: 'অর্ডারের অবস্থা বদলেছে',
+    bodyBn: `অর্ডার ${updated.orderNo ?? ''} এখন ${ORDER_STATUS_BN[next] ?? next}।`,
   });
 
   res.status(200).json({ success: true, order: toVendorOrder(updated) });

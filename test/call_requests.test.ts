@@ -23,6 +23,7 @@ const createdUserIds: string[] = [];
 let farmerToken = '';
 let farmerId = '';
 let expertToken = '';
+let expertUserId = '';
 let vendorToken = '';
 let bookingId = '';
 let strangerId = '';
@@ -62,6 +63,7 @@ beforeAll(async () => {
   const farmer = await createAccount(Role.FARMER);
   farmerId = farmer.id;
   const expertUser = await createAccount(Role.EXPERT);
+  expertUserId = expertUser.id;
   const vendorUser = await createAccount(Role.VENDOR);
   const stranger = await createAccount(Role.FARMER);
   strangerId = stranger.id;
@@ -145,6 +147,29 @@ describe('callback requests', () => {
     expect(response.status).toBe(403);
   });
 
+  it('tells the target through their notification bell', async () => {
+    const inbox = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', `Bearer ${farmerToken}`);
+    expect(inbox.status).toBe(200);
+    expect(inbox.body.unread).toBeGreaterThanOrEqual(1);
+
+    const call = inbox.body.notifications.find(
+      (row: { kind: string }) => row.kind === 'call_request',
+    );
+    expect(call.title_bn).toContain('কল');
+
+    const cleared = await request(app)
+      .post('/api/notifications/read-all')
+      .set('Authorization', `Bearer ${farmerToken}`);
+    expect(cleared.status).toBe(200);
+
+    const after = await request(app)
+      .get('/api/notifications')
+      .set('Authorization', `Bearer ${farmerToken}`);
+    expect(after.body.unread).toBe(0);
+  });
+
   it('refuses a vendor call to an account that never bought from the shop', async () => {
     const response = await request(app)
       .post(`/api/vendor/customers/${strangerId}/call`)
@@ -176,5 +201,31 @@ describe('callback requests', () => {
       .get('/api/calls/mine')
       .set('Authorization', `Bearer ${farmerToken}`);
     expect(after.body.incoming).toHaveLength(0);
+  });
+
+  it('refuses a bare call request against an account with no shared history', async () => {
+    const response = await request(app)
+      .post('/api/calls')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ target_user_id: strangerId, context: 'customer' });
+    expect(response.status).toBe(403);
+    expect(response.body.code).toBe('call_not_allowed');
+  });
+
+  it('requires a context instead of guessing one', async () => {
+    const response = await request(app)
+      .post('/api/calls')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ target_user_id: strangerId });
+    expect(response.status).toBe(400);
+  });
+
+  it('accepts a generic request between two accounts that share a booking', async () => {
+    const response = await request(app)
+      .post('/api/calls')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ target_user_id: expertUserId, context: 'booking', context_id: bookingId });
+    expect(response.status).toBe(201);
+    expect(response.body.request.target.role).toBe('expert');
   });
 });
