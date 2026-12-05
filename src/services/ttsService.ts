@@ -6,49 +6,63 @@ import { env } from '../config/env';
 import { AppError } from '../lib/errors';
 
 /**
- * Server-side speech synthesis with two-tier caching.
+ * Server-side speech synthesis with Gemini TTS and two-tier caching.
  *
- * Tier 1 — in-process LRU (Map, 200 entries): instant on the same server process.
- * Tier 2 — disk cache (tts_cache/ directory, SHA-256 keyed .mp3 files): survives
- *           restarts; shared across worker threads; doubles as an offline fallback
- *           when the Google Cloud TTS API is temporarily unreachable.
+ * Tier 1 — in-process LRU (Map, 40 entries): instant on the same process.
+ * Tier 2 — disk cache (tts_cache/, SHA-256 keyed .wav files): survives restarts
+ *           and doubles as an offline fallback when Gemini is unreachable.
  *
- * Upgrade path: replace `readDiskCache` / `writeDiskCache` with Supabase Storage
- * calls (bucket: "tts-cache", key: `${hash}.mp3`) to share the cache across
- * horizontally-scaled instances and avoid any local disk dependency.
+ * Why Gemini and not the phone's own voice: many Android phones in Bangladesh
+ * ship with no Bangla voice at all, so `setLanguage('bn-BD')` silently falls
+ * back to an English voice. Synthesising on the server gives every phone the
+ * same Bangla voice.
  *
- * Device TTS is not enough for this app: many Android phones in Bangladesh ship
- * with no Bangla voice, so `setLanguage('bn-BD')` silently falls back to an
- * English voice. Synthesising on the server gives every phone the same Bangla
- * female voice.
+ * Why not Google Cloud Text-to-Speech or the `agrisense_tts/` Piper sidecar:
+ * Cloud TTS needed a second key that only authorises TTS, and the sidecar ran
+ * Griffin-Lim on a CPU at roughly 0.25 s per character (minutes for one
+ * treatment) while being serialised behind a single lock. Both are replaced by
+ * one Gemini call on the key this project already uses. The sidecar directory is
+ * deliberately left in the repository so `git revert` is a complete rollback.
  *
- * Google Cloud Text-to-Speech needs its own API key — the Gemini key from AI
- * Studio does not authorise this API. Without a key the endpoint returns 503 and
- * the app keeps using the device voice.
+ * Unary Gemini 3.8 TTS answers with a complete WAV (24 kHz mono 16-bit, RIFF
+ * header). There is no MP3 output, which is why the payload is ~48 KB/s of
+ * audio: a 500-character chunk is roughly 1.5 MB, so both cache tiers are sized
+ * for that instead of for MP3s.
  */
 
-const TTS_BASE = 'https://texttospeech.googleapis.com/v1';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 /// A full treatment answer (steps, organic and chemical options, precautions)
 /// must fit in one request, or the app would need to stitch audio together.
 const MAX_CHARS = 1800;
-/// In-process LRU cap; this is a hot path so keep it small and fast.
-const MEM_CACHE_LIMIT = 200;
+/// Gemini synthesises a whole paragraph in one go, but a long text in one call
+/// is slower than the client's request deadline and produces a multi-megabyte
+/// response. Chunks are synthesised one after another and stitched into a single
+/// WAV, so the caller still receives exactly one clip.
+const CHUNK_CHARS = 500;
+/// In-process LRU cap. WAV payloads are ~10x an MP3 of the same speech, so 40
+/// entries (~60 MB) replaces the old 200 MP3s (~40 MB) without growing the heap.
+const MEM_CACHE_LIMIT = 40;
 /// Disk cache directory relative to the project root (created on first use).
 const DISK_CACHE_DIR = path.join(process.cwd(), 'tts_cache');
-/// Maximum number of .mp3 files to keep on disk (oldest by mtime are evicted).
-const DISK_CACHE_MAX_FILES = 2000;
-/// The local sidecar runs Griffin-Lim on a CPU at roughly 0.25 s per character,
-/// so a full 1800-character treatment needs minutes. Timing out here is not a
-/// slow answer: it is the app falling back to a voice that cannot read Bangla at
-/// all, so the budget covers the worst case the endpoint accepts.
-const LOCAL_TIMEOUT_MS = 600_000;
-/// Google answers a short synthesis in well under a second; this only exists so
-/// a stalled connection cannot outlive the request that started it.
-const GOOGLE_TIMEOUT_MS = 30_000;
+/// Maximum number of .wav files kept on disk (~1.5 MB each, so ~450 MB).
+const DISK_CACHE_MAX_FILES = 300;
+/// One chunk's budget. Gemini answers 500 characters in a few seconds; this only
+/// exists so a stalled connection cannot outlive the request that started it.
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/// Read aloud is the job Google recommends the lite model for: it answers
+/// faster and cheaper than the full model for the same text. The full model is
+/// the fallback when a project has no access to the lite one.
+const PRIMARY_TTS_MODEL =
+  (env.GEMINI_TTS_MODEL ?? '').trim() || 'gemini-3.8-flash-lite-tts';
+const TTS_MODELS = [...new Set([PRIMARY_TTS_MODEL, 'gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'])];
+
+/// Prebuilt voices, used only when the Voices API cannot be reached. Gemini
+/// detects the language from the text, so one voice serves Bangla and English.
+const FALLBACK_VOICES: Record<VoiceGender, string> = { FEMALE: 'Kore', MALE: 'Puck' };
 
 interface VoiceChoice {
   name: string;
-  languageCode: string;
   /// The voice actually chosen. It differs from the request when the API has no
   /// voice of the requested gender, and the caller needs to know that.
   gender: VoiceGender;
@@ -64,24 +78,33 @@ interface CacheEntry {
   gender: VoiceGender;
 }
 
-/// Keyed by `${languageCode}:${gender}`. Keying on language alone would hand a
-/// male preference the female voice the first caller happened to resolve.
-const voiceByLanguage = new Map<string, VoiceChoice | null>();
+/// Keyed by gender: the voice is resolved once per process, and a male request
+/// must not be handed the female voice the first caller happened to resolve.
+const voiceByGender = new Map<VoiceGender, VoiceChoice>();
 const memCache = new Map<string, CacheEntry>();
-/// True while one sidecar synthesis is running; see synthesizeWithSidecar.
-let sidecarBusy = false;
+/// True after the Voices API failed once, so every later request uses the
+/// prebuilt pair instead of paying for a lookup that is known to fail.
+let voiceLookupBroken = false;
 
-function apiKey(): string {
-  return (env.GOOGLE_TTS_API_KEY ?? '').trim();
+/**
+ * The keys synthesis may use, in order.
+ *
+ * `GEMINI_TTS_API_KEY` keeps voice generation off the quota that diagnosis and
+ * the assistant spend, and the optional second key is there for a demo that
+ * cannot afford to be stopped by one key's daily limit: a 429 or 403 moves on to
+ * the next key instead of failing the request.
+ */
+function ttsKeys(): string[] {
+  const keys: string[] = [];
+  for (const candidate of [env.GEMINI_TTS_API_KEY, env.GEMINI_TTS_API_KEY_2, env.GEMINI_API_KEY]) {
+    const key = (candidate ?? '').trim();
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  return keys;
 }
 
-/// An empty value disables the sidecar, which is how a deployment without the
-/// Python service (or without its weights) skips it entirely.
-function sidecarUrl(): string {
-  return (env.BANGLA_TTS_URL ?? '').trim().replace(/\/+$/, '');
-}
-
-function unavailable(): AppError {
+function unavailable(detail?: string): AppError {
+  if (detail) console.warn(`[TTS] ${detail}`);
   return new AppError(
     503,
     'tts_unavailable',
@@ -94,12 +117,12 @@ function unavailable(): AppError {
 // ─── Disk cache helpers ───────────────────────────────────────────────────────
 
 /// Bumped when the speech engine changes. It is part of the cache key together
-/// with TTS_VOICE_TAG, so a deployment that keeps its tts_cache/ directory does
-/// not serve clips made by the previous engine or a different speaker: without
-/// this, every text already cached would keep playing the old voice forever,
-/// because the key is otherwise language + text only.
-/// v1 = TensorFlow bangla-tts, v2 = Piper bn_BD-google-medium.
-const TTS_CACHE_VERSION = 'v2-piper';
+/// with the resolved voice name, so a deployment that keeps its tts_cache/
+/// directory does not serve clips made by the previous engine or speaker:
+/// without this, every text already cached would keep playing the old voice
+/// forever, because the key is otherwise language + text only.
+/// v1 = TensorFlow bangla-tts, v2 = Piper bn_BD-google-medium, v3 = Gemini TTS.
+const TTS_CACHE_VERSION = 'v3-gemini';
 
 /**
  * The cache key must include the voice, not just the text.
@@ -109,10 +132,10 @@ const TTS_CACHE_VERSION = 'v2-piper';
  * forever, and the setting would look broken in a way that is very hard to
  * reproduce — it would depend on who spoke first after a cache flush.
  */
-function ttsHash(languageCode: string, text: string, gender: VoiceGender): string {
+function ttsHash(languageCode: string, voice: string, text: string, gender: VoiceGender): string {
   return crypto
     .createHash('sha256')
-    .update(`${TTS_CACHE_VERSION}\0${env.TTS_VOICE_TAG}\0${languageCode}\0${gender}\0${text}`)
+    .update(`${TTS_CACHE_VERSION}\0${voice}\0${languageCode}\0${gender}\0${text}`)
     .digest('hex');
 }
 
@@ -125,10 +148,10 @@ function ensureCacheDir(): void {
 }
 
 function readDiskCache(hash: string): CacheEntry | null {
-  const mp3Path = path.join(DISK_CACHE_DIR, `${hash}.mp3`);
+  const audioPath = path.join(DISK_CACHE_DIR, `${hash}.wav`);
   const metaPath = path.join(DISK_CACHE_DIR, `${hash}.json`);
   try {
-    const audio = fs.readFileSync(mp3Path).toString('base64');
+    const audio = fs.readFileSync(audioPath).toString('base64');
     const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
       mime: string;
       voice: string;
@@ -145,10 +168,10 @@ function readDiskCache(hash: string): CacheEntry | null {
 
 function writeDiskCache(hash: string, entry: CacheEntry): void {
   ensureCacheDir();
-  const mp3Path = path.join(DISK_CACHE_DIR, `${hash}.mp3`);
+  const audioPath = path.join(DISK_CACHE_DIR, `${hash}.wav`);
   const metaPath = path.join(DISK_CACHE_DIR, `${hash}.json`);
   try {
-    fs.writeFileSync(mp3Path, Buffer.from(entry.audio, 'base64'));
+    fs.writeFileSync(audioPath, Buffer.from(entry.audio, 'base64'));
     fs.writeFileSync(
       metaPath,
       JSON.stringify({ mime: entry.mime, voice: entry.voice, gender: entry.gender }),
@@ -159,7 +182,7 @@ function writeDiskCache(hash: string, entry: CacheEntry): void {
   }
 }
 
-/** Evicts oldest files when the disk cache exceeds DISK_CACHE_MAX_FILES .mp3s. */
+/** Evicts oldest files when the disk cache exceeds DISK_CACHE_MAX_FILES .wavs. */
 let evictionInFlight = false;
 
 function evictDiskCacheIfNeeded(): void {
@@ -177,7 +200,7 @@ function evictDiskCacheIfNeeded(): void {
 }
 
 async function evictDiskCache(): Promise<void> {
-  const names = (await fs.promises.readdir(DISK_CACHE_DIR)).filter((f) => f.endsWith('.mp3'));
+  const names = (await fs.promises.readdir(DISK_CACHE_DIR)).filter((f) => f.endsWith('.wav'));
   if (names.length <= DISK_CACHE_MAX_FILES) return;
 
   const stats = await Promise.all(
@@ -195,8 +218,8 @@ async function evictDiskCache(): Promise<void> {
 
   files.sort((a, b) => a.mtime - b.mtime);
   for (const { name } of files.slice(0, files.length - DISK_CACHE_MAX_FILES)) {
-    const base = name.replace(/\.mp3$/, '');
-    await fs.promises.unlink(path.join(DISK_CACHE_DIR, `${base}.mp3`)).catch(() => {});
+    const base = name.replace(/\.wav$/, '');
+    await fs.promises.unlink(path.join(DISK_CACHE_DIR, `${base}.wav`)).catch(() => {});
     await fs.promises.unlink(path.join(DISK_CACHE_DIR, `${base}.json`)).catch(() => {});
   }
 }
@@ -204,148 +227,331 @@ async function evictDiskCache(): Promise<void> {
 // ─── Voice selection ──────────────────────────────────────────────────────────
 
 /**
- * Asks the API which voices exist instead of hard-coding a name, so a renamed or
- * retired voice surfaces as a clear error rather than a silent English fallback.
+ * Asks the Voices API which prebuilt voices present as the requested gender,
+ * instead of hard-coding a name whose gender nobody documented: the 30 prebuilt
+ * voices are listed by character ("Firm", "Bright"), not by gender, so a guess
+ * here is a guess the app then repeats to the user as `voice_gender`.
  *
- * The requested gender is honoured when the API offers one; if it does not, the
- * female voice is used rather than failing. A male preference answered in a
- * female voice is a disappointment; a 503 is a broken app.
+ * A failure is not fatal — the prebuilt pair above always synthesises speech in
+ * the right language. A voice lookup that throws would turn a working feature
+ * into a 503.
  */
-async function pickVoice(
-  languageCode: string,
-  key: string,
-  gender: VoiceGender,
-): Promise<VoiceChoice> {
-  const cacheKey = `${languageCode}:${gender}`;
-  const cached = voiceByLanguage.get(cacheKey);
+async function pickVoice(gender: VoiceGender): Promise<VoiceChoice> {
+  const cached = voiceByGender.get(gender);
   if (cached) return cached;
+  if (voiceLookupBroken) return { name: FALLBACK_VOICES[gender], gender };
 
-  const response = await fetch(
-    `${TTS_BASE}/voices?languageCode=${encodeURIComponent(languageCode)}&key=${encodeURIComponent(key)}`,
-    { signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS) },
-  );
+  const key = ttsKeys()[0];
+  if (!key) throw unavailable('no Gemini key configured');
+
+  const wanted = gender === 'MALE' ? 'male' : 'female';
+  try {
+    const response = await fetch(
+      `${GEMINI_BASE}/voices?gender=${wanted}&type=prebuilt&page_size=5`,
+      { headers: { 'x-goog-api-key': key }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+    if (!response.ok) {
+      const detail = await response.text();
+      console.warn(`[TTS] voice lookup failed (${response.status}): ${detail.slice(0, 200)}`);
+      voiceLookupBroken = true;
+      return { name: FALLBACK_VOICES[gender], gender };
+    }
+    const payload = (await response.json()) as {
+      voices?: Array<{ id?: string; name?: string; gender?: string }>;
+    };
+    const found = payload.voices?.find((voice) => (voice.id ?? voice.name ?? '').trim() !== '');
+    if (!found) {
+      voiceLookupBroken = true;
+      return { name: FALLBACK_VOICES[gender], gender };
+    }
+    // `id` is the value speechConfig accepts; `name` is the resource path
+    // ("voices/Kore") on some builds, so the prefix is stripped as well.
+    const name = (found.id ?? found.name ?? '').trim().replace(/^voices\//, '');
+    const choice: VoiceChoice = { name: name || FALLBACK_VOICES[gender], gender };
+    voiceByGender.set(gender, choice);
+    return choice;
+  } catch (error) {
+    const reason = error instanceof Error ? error.name : 'unknown';
+    console.warn(`[TTS] voice lookup unavailable (${reason}), using ${FALLBACK_VOICES[gender]}`);
+    voiceLookupBroken = true;
+    return { name: FALLBACK_VOICES[gender], gender };
+  }
+}
+
+// ─── Text preparation ─────────────────────────────────────────────────────────
+
+/**
+ * The transcript Gemini speaks is read verbatim: it does not strip markdown, so
+ * an answer that left the server as "**ধানের ব্লাস্ট**" was read aloud with the
+ * asterisks. Emoji and URLs are noise in speech, and the model says them.
+ *
+ * Deliberately conservative: only markup that would be *spoken* is removed.
+ * Bengali digits, "।" and normal punctuation stay, because they are how the
+ * text sounds right.
+ */
+export function speechText(raw: string): string {
+  let text = raw;
+  text = text.replace(/```[\s\S]*?```/g, ' '); // fenced code blocks
+  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, ' '); // images
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'); // links keep their label
+  text = text.replace(/<[^>]+>/g, ' '); // inline HTML
+  text = text.replace(/https?:\/\/\S+/g, ' ');
+  text = text.replace(/[*_`~#>|]+/g, ' ');
+  text = text.replace(/^[\s]*[-•]\s+/gm, ' '); // list bullets
+  text = text.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, ' ');
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** Splits on sentence terminators (Bangla "।" included), never mid-sentence. */
+function sentences(text: string): string[] {
+  const out: string[] = [];
+  let current = '';
+  for (const char of text) {
+    current += char;
+    if (char === '।' || char === '.' || char === '!' || char === '?' || char === '\n') {
+      out.push(current);
+      current = '';
+    }
+  }
+  if (current.trim()) out.push(current);
+  return out;
+}
+
+/** A single sentence longer than a chunk is broken on spaces, then hard-cut. */
+function hardSplit(sentence: string): string[] {
+  const pieces: string[] = [];
+  let buffer = '';
+  for (const word of sentence.split(' ')) {
+    if (word.length > CHUNK_CHARS) {
+      if (buffer) {
+        pieces.push(buffer);
+        buffer = '';
+      }
+      for (let i = 0; i < word.length; i += CHUNK_CHARS) {
+        pieces.push(word.slice(i, i + CHUNK_CHARS));
+      }
+      continue;
+    }
+    if (!buffer) buffer = word;
+    else if (buffer.length + 1 + word.length <= CHUNK_CHARS) buffer = `${buffer} ${word}`;
+    else {
+      pieces.push(buffer);
+      buffer = word;
+    }
+  }
+  if (buffer) pieces.push(buffer);
+  return pieces;
+}
+
+/** Groups sentences into <= CHUNK_CHARS pieces. */
+export function chunkText(text: string): string[] {
+  const chunks: string[] = [];
+  let buffer = '';
+  for (const raw of sentences(text)) {
+    const sentence = raw.trim();
+    if (!sentence) continue;
+    if (sentence.length > CHUNK_CHARS) {
+      if (buffer) {
+        chunks.push(buffer);
+        buffer = '';
+      }
+      chunks.push(...hardSplit(sentence));
+      continue;
+    }
+    if (!buffer) buffer = sentence;
+    else if (buffer.length + 1 + sentence.length <= CHUNK_CHARS) buffer = `${buffer} ${sentence}`;
+    else {
+      chunks.push(buffer);
+      buffer = sentence;
+    }
+  }
+  if (buffer) chunks.push(buffer);
+  return chunks.length > 0 ? chunks : [text];
+}
+
+// ─── WAV handling ─────────────────────────────────────────────────────────────
+
+interface Pcm {
+  sampleRate: number;
+  channels: number;
+  bits: number;
+  data: Buffer;
+}
+
+/**
+ * Reads the PCM payload out of a RIFF/WAVE buffer.
+ *
+ * The header cannot be assumed to be exactly 44 bytes: RIFF allows extra chunks
+ * (LIST/INFO) between "fmt " and "data", so the chunks are walked. A buffer that
+ * is not RIFF at all is treated as headerless PCM, which is what a request for
+ * AUDIO_L16 would produce.
+ */
+function asPcm(buffer: Buffer): Pcm {
+  const fallback: Pcm = { sampleRate: 24000, channels: 1, bits: 16, data: buffer };
+  if (buffer.length < 44 || buffer.toString('ascii', 0, 4) !== 'RIFF') return fallback;
+
+  let format: Pcm = { sampleRate: 24000, channels: 1, bits: 16, data: Buffer.alloc(0) };
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.toString('ascii', offset, offset + 4);
+    const size = buffer.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    if (id === 'fmt ' && size >= 16) {
+      format = {
+        ...format,
+        channels: buffer.readUInt16LE(start + 2),
+        sampleRate: buffer.readUInt32LE(start + 4),
+        bits: buffer.readUInt16LE(start + 14),
+      };
+    } else if (id === 'data') {
+      // A streaming writer may leave 0xFFFFFFFF here; the real length is
+      // whatever actually arrived.
+      const declared = size === 0xffffffff ? buffer.length - start : size;
+      const available = Math.min(declared, buffer.length - start);
+      return { ...format, data: buffer.subarray(start, start + available) };
+    }
+    offset = start + size + (size % 2);
+  }
+  return { ...format, data: Buffer.alloc(0) };
+}
+
+/** Wraps PCM pieces in one 44-byte RIFF header. */
+function buildWav(clips: Pcm[]): Buffer {
+  const first = clips[0]!;
+  const data = Buffer.concat(clips.map((clip) => clip.data));
+  const blockAlign = first.channels * (first.bits / 8);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(first.channels, 22);
+  header.writeUInt32LE(first.sampleRate, 24);
+  header.writeUInt32LE(first.sampleRate * blockAlign, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(first.bits, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+// ─── Gemini synthesis ─────────────────────────────────────────────────────────
+
+type Attempt =
+  | { ok: true; audio: Buffer; mime: string }
+  | { ok: false; status: number; detail: string };
+
+/**
+ * One generateContent call. Returns the failure instead of throwing so the caller
+ * can decide between the next model and the next key: a 404 means this project
+ * has no access to that model, a 429 means this key is out of quota, and neither
+ * is a reason to give up on the text.
+ */
+async function attemptSynthesis(
+  text: string,
+  voice: string,
+  model: string,
+  key: string,
+): Promise<Attempt> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            // No languageCode: there is no such instruction for these models.
+            // They detect the language from the text, and the only valid voice
+            // instruction here is the prebuilt voice name.
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+          },
+        }),
+      },
+    );
+  } catch (error) {
+    const reason = error instanceof Error ? error.name : 'unknown';
+    return { ok: false, status: 0, detail: `fetch failed (${reason})` };
+  }
+
   if (!response.ok) {
-    const detail = await response.text();
-    console.warn(`[TTS] voice lookup failed (${response.status}): ${detail.slice(0, 200)}`);
-    throw unavailable();
+    const detail = await response.text().catch(() => '');
+    return { ok: false, status: response.status, detail: detail.slice(0, 300) };
   }
 
   const payload = (await response.json()) as {
-    voices?: Array<{ name?: string; languageCodes?: string[]; ssmlGender?: string }>;
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          inlineData?: { mimeType?: string; data?: string };
+          inline_data?: { mime_type?: string; data?: string };
+        }>;
+      };
+    }>;
   };
-  const voices = payload.voices ?? [];
-  if (voices.length === 0) {
-    console.warn(`[TTS] no voices for ${languageCode}`);
-    throw unavailable();
+  const parts = payload.candidates?.[0]?.content?.parts ?? [];
+  for (const part of parts) {
+    const inline = part.inlineData ?? part.inline_data;
+    if (inline?.data) {
+      return {
+        ok: true,
+        audio: Buffer.from(inline.data, 'base64'),
+        // REST answers with camelCase; some responses and SDK mirrors use
+        // snake_case. Either way the bytes are a complete WAV.
+        mime:
+          (inline as { mimeType?: string }).mimeType ??
+          (inline as { mime_type?: string }).mime_type ??
+          'audio/wav',
+      };
+    }
   }
-
-  // Female stays the fallback: it is the voice this app has always promised, so
-  // an unlabelled voice is safer presented as female than as male.
-  const chosen =
-    voices.find((voice) => voice.ssmlGender === gender) ??
-    voices.find((voice) => voice.ssmlGender === 'FEMALE') ??
-    voices[0]!;
-  const resolved: VoiceGender = chosen.ssmlGender === 'MALE' ? 'MALE' : 'FEMALE';
-  const choice: VoiceChoice = {
-    name: chosen.name ?? '',
-    languageCode: chosen.languageCodes?.[0] ?? languageCode,
-    gender: resolved,
-  };
-  voiceByLanguage.set(cacheKey, choice);
-  return choice;
+  return { ok: false, status: 422, detail: 'no audio in response' };
 }
 
-// ─── Local sidecar ────────────────────────────────────────────────────────────
-
 /**
- * Asks the local bangla-tts service for speech. Returns null instead of throwing
- * so a missing or unhealthy sidecar degrades to Google rather than failing the
- * request. Bangla only: the sidecar has no English model.
+ * Synthesises one chunk, walking the key list and the model list.
+ *
+ * A key that reports quota or permission trouble (429/403) is skipped in favour
+ * of the next key; anything else is about this model or this request and moves
+ * on to the next model on the same key.
  */
-async function synthesizeWithSidecar(
-  text: string,
-  language: string,
-  gender: VoiceGender,
-): Promise<CacheEntry | null> {
-  const base = sidecarUrl();
-  if (!base || language !== 'bn-BD') return null;
+async function synthesizeChunk(text: string, voice: string): Promise<Buffer> {
+  const keys = ttsKeys();
+  if (keys.length === 0) throw unavailable('no Gemini key configured');
 
-  // The sidecar serialises inference behind a single lock, so a second request
-  // would spend its entire budget waiting and then time out — holding a socket
-  // and a client for ten minutes to return nothing. Let it fall through to the
-  // cloud voice instead of queueing behind the first.
-  if (sidecarBusy) {
-    console.info('[TTS] sidecar busy, using the cloud voice for this request');
-    return null;
+  let last = 'no attempt was made';
+  for (const key of keys) {
+    let keyExhausted = false;
+    for (const model of TTS_MODELS) {
+      const attempt = await attemptSynthesis(text, voice, model, key);
+      if (attempt.ok) return attempt.audio;
+      last = `${model} -> ${attempt.status} ${attempt.detail}`;
+      if (attempt.status === 429 || attempt.status === 403) {
+        keyExhausted = true;
+        break;
+      }
+      // 422 with no audio means the model had nothing to say for this text.
+      if (attempt.status === 422 && attempt.detail === 'no audio in response') {
+        throw new AppError(
+          422,
+          'tts_empty',
+          'This text could not be read aloud',
+          undefined,
+          'এই লেখাটি পড়ে শোনানো যাচ্ছে না।',
+        );
+      }
+    }
+    if (!keyExhausted) break;
+    console.warn('[TTS] key out of quota, trying the next one');
   }
-  sidecarBusy = true;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LOCAL_TIMEOUT_MS);
-  try {
-    const response = await fetch(`${base}/synthesize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // The gender travels, not a speaker ID: the sidecar is the only thing that
-      // knows this model's speaker layout, so swapping the voice model stays a
-      // sidecar change instead of a backend one.
-      body: JSON.stringify({ text, gender }),
-      signal: controller.signal,
-    });
-    if (response.status === 422) {
-      // The sidecar understood the text and produced nothing: nothing to speak.
-      // Falling through to Google would spend a request to learn the same thing,
-      // and without a key the app would be told "speech unavailable" instead of
-      // "this text cannot be read".
-      throw new AppError(
-        422,
-        'tts_empty',
-        'This text could not be read aloud',
-        undefined,
-        'এই লেখাটি পড়ে শোনানো যাচ্ছে না।',
-      );
-    }
-    if (!response.ok) {
-      console.warn(`[TTS] sidecar returned ${response.status}`);
-      return null;
-    }
-    const payload = (await response.json()) as {
-      audio_base64?: string;
-      mime_type?: string;
-      voice?: string;
-      gender?: string;
-      elapsed_seconds?: number;
-    };
-    if (!payload.audio_base64) {
-      console.warn('[TTS] sidecar response had no audio');
-      return null;
-    }
-    console.info(
-      `[TTS] sidecar synthesised ${text.length} chars in ${payload.elapsed_seconds ?? '?'}s`,
-    );
-    // The sidecar echoes the voice it used. When it says nothing, assume FEMALE
-    // rather than the requested gender: a sidecar older than the gender support
-    // ignores the field and always renders speaker 15. Assuming the request
-    // would label female audio as male, and then cache that label.
-    const reported = typeof payload.gender === 'string' ? payload.gender.trim().toUpperCase() : '';
-    const served: VoiceGender = reported === 'MALE' ? 'MALE' : 'FEMALE';
-    return {
-      audio: payload.audio_base64,
-      mime: payload.mime_type ?? 'audio/wav',
-      voice: payload.voice ?? 'bangla-tts',
-      gender: served,
-    };
-  } catch (error) {
-    // A 422 is an answer about the text, not a failure of the sidecar, so it
-    // must reach the caller instead of being flattened into "unavailable".
-    if (error instanceof AppError) throw error;
-    const reason = error instanceof Error ? error.name : 'unknown';
-    console.warn(`[TTS] sidecar unavailable (${reason})`);
-    return null;
-  } finally {
-    sidecarBusy = false;
-    clearTimeout(timer);
-  }
+  throw unavailable(last);
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -359,8 +565,16 @@ export interface SynthesizedSpeech {
   voice_gender: VoiceGender;
   /** true when the audio was served from either memory or disk cache. */
   cached: boolean;
-  /** 'memory' | 'disk' | 'sidecar' | 'api' — which tier served this response. */
-  cache_tier: 'memory' | 'disk' | 'sidecar' | 'api';
+  /** 'memory' | 'disk' | 'api' — which tier served this response. */
+  cache_tier: 'memory' | 'disk' | 'api';
+}
+
+function remember(hash: string, entry: CacheEntry): void {
+  memCache.set(hash, entry);
+  if (memCache.size > MEM_CACHE_LIMIT) {
+    const oldest = memCache.keys().next().value;
+    if (oldest !== undefined) memCache.delete(oldest);
+  }
 }
 
 export async function synthesizeSpeech(
@@ -368,7 +582,7 @@ export async function synthesizeSpeech(
   languageCode = 'bn-BD',
   voiceGender: VoiceGender = 'FEMALE',
 ): Promise<SynthesizedSpeech> {
-  const clean = text.trim();
+  const clean = speechText(text);
   if (!clean) {
     throw new AppError(400, 'validation_error', 'Text is required', undefined, 'পড়ার জন্য লেখা দিন।');
   }
@@ -383,7 +597,10 @@ export async function synthesizeSpeech(
   }
 
   const language = languageCode.startsWith('en') ? 'en-US' : 'bn-BD';
-  const hash = ttsHash(language, clean, voiceGender);
+  // The voice is part of the key, so the cache cannot answer a male request
+  // with the female clip that happened to be synthesised first.
+  const voice = await pickVoice(voiceGender);
+  const hash = ttsHash(language, voice.name, clean, voice.gender);
 
   // Tier 1: in-process memory cache
   const memHit = memCache.get(hash);
@@ -402,12 +619,7 @@ export async function synthesizeSpeech(
   // Tier 2: disk cache
   const diskHit = readDiskCache(hash);
   if (diskHit) {
-    // Promote to memory cache
-    memCache.set(hash, diskHit);
-    if (memCache.size > MEM_CACHE_LIMIT) {
-      const oldest = memCache.keys().next().value;
-      if (oldest !== undefined) memCache.delete(oldest);
-    }
+    remember(hash, diskHit);
     return {
       audio_base64: diskHit.audio,
       mime_type: diskHit.mime,
@@ -419,67 +631,24 @@ export async function synthesizeSpeech(
     };
   }
 
-  // Tier 3a: local sidecar. No API key needed, so it also covers deployments
-  // that cannot use Google at all.
-  const local = await synthesizeWithSidecar(clean, language, voiceGender);
-  if (local) {
-    memCache.set(hash, local);
-    if (memCache.size > MEM_CACHE_LIMIT) {
-      const oldest = memCache.keys().next().value;
-      if (oldest !== undefined) memCache.delete(oldest);
-    }
-    writeDiskCache(hash, local);
-    return {
-      audio_base64: local.audio,
-      mime_type: local.mime,
-      voice: local.voice,
-      language,
-      voice_gender: local.gender,
-      cached: false,
-      cache_tier: 'sidecar',
-    };
+  // Tier 3: Gemini. Every chunk is synthesised in order and stitched into one
+  // WAV, so the response stays a single clip for a full treatment answer.
+  const pieces: Pcm[] = [];
+  for (const chunk of chunkText(clean)) {
+    pieces.push(asPcm(await synthesizeChunk(chunk, voice.name)));
   }
-
-  // Tier 3b: Google Cloud TTS API
-  const key = apiKey();
-  if (!key) throw unavailable();
-  const voice = await pickVoice(language, key, voiceGender);
-  const response = await fetch(`${TTS_BASE}/text:synthesize?key=${encodeURIComponent(key)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS),
-    body: JSON.stringify({
-      input: { text: clean },
-      voice: { languageCode: voice.languageCode, name: voice.name },
-      audioConfig: { audioEncoding: 'MP3', speakingRate: 0.95, pitch: 0 },
-    }),
-  });
-
-  if (!response.ok) {
-    const detail = await response.text();
-    console.warn(`[TTS] synthesis failed (${response.status}): ${detail.slice(0, 200)}`);
-    throw unavailable();
-  }
-
-  const payload = (await response.json()) as { audioContent?: string };
-  if (!payload.audioContent) {
-    console.warn('[TTS] response had no audioContent');
-    throw unavailable();
+  if (pieces.every((piece) => piece.data.length === 0)) {
+    throw unavailable('Gemini returned audio with no samples');
   }
 
   const entry: CacheEntry = {
-    audio: payload.audioContent,
-    mime: 'audio/mpeg',
+    audio: buildWav(pieces).toString('base64'),
+    mime: 'audio/wav',
     voice: voice.name,
     gender: voice.gender,
   };
 
-  // Write to both caches (non-blocking best-effort for disk)
-  memCache.set(hash, entry);
-  if (memCache.size > MEM_CACHE_LIMIT) {
-    const oldest = memCache.keys().next().value;
-    if (oldest !== undefined) memCache.delete(oldest);
-  }
+  remember(hash, entry);
   writeDiskCache(hash, entry);
 
   return {

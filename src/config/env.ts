@@ -32,10 +32,6 @@ const envSchema = z.object({
   /// trusting the header on a directly exposed port lets a caller forge req.ip
   /// and step around every rate limit.
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(0),
-  /// Identifies the speech voice in the cache key. Set it to something that
-  /// changes when the sidecar's voice changes (model or speaker), otherwise
-  /// clips cached for the previous voice keep being served for the same text.
-  TTS_VOICE_TAG: z.string().default(''),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   DIRECT_URL: z.string().min(1).optional(),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
@@ -82,13 +78,19 @@ const envSchema = z.object({
   /// ingest loop is sequential, and the scheduler waits for it to settle, so a
   /// feed that stalls would hold up every feed after it and the next day's run.
   RSS_FETCH_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
-  /// Google Cloud Text-to-Speech key (not the Gemini AI Studio key).
-  GOOGLE_TTS_API_KEY: z.string().optional(),
-  /// Local bangla-tts sidecar (`agrisense_tts/`). Needs no API key, but requires
-  /// Python 3.7 + TensorFlow 1.14 and the 628 MB model weights. Set it to an
-  /// empty string to disable the sidecar and leave Google or the device voice
-  /// in charge.
-  BANGLA_TTS_URL: z.string().default('http://127.0.0.1:5050'),
+  /// Gemini TTS key. Kept separate from GEMINI_API_KEY so reading answers aloud
+  /// cannot spend the quota crop diagnosis and the assistant need. Empty reuses
+  /// GEMINI_API_KEY.
+  GEMINI_TTS_API_KEY: z.string().optional(),
+  /// Optional second TTS key, tried when the first answers 429 (quota) or 403.
+  /// It exists so a demonstration cannot be stopped by one key's daily limit.
+  GEMINI_TTS_API_KEY_2: z.string().optional(),
+  /// Read-aloud model. The lite model is the one Google recommends for reading
+  /// long text aloud; gemini-3.8-flash-tts is the automatic fallback.
+  GEMINI_TTS_MODEL: z.string().default('gemini-3.8-flash-lite-tts'),
+  /// Transcription key for voice commands. Empty reuses GEMINI_API_KEY, so a
+  /// deployment that wants them separated can be, without a second code path.
+  GEMINI_STT_API_KEY: z.string().optional(),
   PUBLIC_API_URL: z.string().url().optional(),
   AI_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(30),
   /// What the platform keeps from each vendor sale, as a percentage. Used to

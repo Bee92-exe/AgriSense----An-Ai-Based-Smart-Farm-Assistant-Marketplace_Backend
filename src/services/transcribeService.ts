@@ -22,10 +22,12 @@ import { VISION_MODEL } from './rag/gemini';
 const GEMINI_STT_MODEL = VISION_MODEL;
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
-/// Same ceiling as the RAG call in `rag/gemini.ts`. Without it a stalled Gemini
-/// request holds the upload until the client or the socket gives up, and the
-/// audio file with it.
-const GEMINI_TIMEOUT_MS = 20_000;
+/// A voice command is a short clip, but transcription still has to read the
+/// whole thing before it answers, and a 15-second utterance takes longer than a
+/// text prompt. Without a ceiling a stalled request holds the upload until the
+/// client gives up, and the audio file with it; too tight a ceiling fails a
+/// perfectly normal command.
+const GEMINI_TIMEOUT_MS = 30_000;
 
 /** MIME types that Gemini's audio understanding accepts inline. */
 const SUPPORTED_AUDIO_MIME: ReadonlySet<string> = new Set([
@@ -51,7 +53,11 @@ export interface TranscribeResult {
   model: string;
 }
 
+/// Voice commands may spend a key of their own, so a busy read-aloud feature
+/// cannot use up the transcription quota. Empty reuses GEMINI_API_KEY.
 function getGeminiKey(): string {
+  const dedicated = (env.GEMINI_STT_API_KEY ?? '').trim();
+  if (dedicated) return dedicated.replace(/^["']|["']$/g, '');
   return ((env.GEMINI_API_KEY as string | undefined) ?? process.env.GEMINI_API_KEY ?? '')
     .trim()
     .replace(/^["']|["']$/g, '');

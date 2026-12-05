@@ -42,7 +42,7 @@ The owner named all of these as critical:
 - **Admin accounts and the vendor/expert approval flow:** whoever can approve controls who sells and who advises.
 - **Orders, vendor payouts and commissions:** order totals, `PLATFORM_COMMISSION_PERCENT`, `VendorPayout`.
 - **Safety of AI treatment advice:** diagnosis results, the RAG knowledge base (`KnowledgeChunk`, editable by experts), published Krishi Barta news, and the blocked-measure safety filter.
-- **API keys and quota:** `GEMINI_API_KEY`, `GOOGLE_TTS_API_KEY`, `WEATHER_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY` (full storage access), `JWT_SECRET`, `DATABASE_URL`.
+- **API keys and quota:** `GEMINI_API_KEY`, `GEMINI_TTS_API_KEY`, `GEMINI_TTS_API_KEY_2`, `GEMINI_STT_API_KEY`, `WEATHER_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY` (full storage access), `JWT_SECRET`, `DATABASE_URL`.
 
 ## 4. Attacker profiles that matter
 
