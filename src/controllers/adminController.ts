@@ -15,6 +15,7 @@ import type {
   AdminResetPasswordInput,
   AdminUserStatusInput,
 } from '../validation/admin';
+import { toWireOrder } from './orderController';
 
 const VENDOR_STATUSES = ['pending', 'verified', 'rejected', 'suspended'] as const;
 const USER_ROLES = ['farmer', 'vendor', 'expert', 'admin'] as const;
@@ -343,6 +344,41 @@ export const listProducts = async (req: Request, res: Response): Promise<void> =
     })),
   });
 };
+
+/**
+ * Orders across every shop. The console had an orders tab wired to a local empty
+ * list, so an admin watching a delivery had no way to see the status a vendor
+ * had just set. Read-only by design: buying and fulfilment belong to the farmer
+ * and the vendor, and an admin there would be a third writer on one order.
+ */
+export const listOrders = async (_req: AuthRequest, res: Response): Promise<void> => {
+  const orders = await prisma.order.findMany({
+    include: {
+      details: {
+        include: {
+          product: {
+            include: { vendor: { include: { user: { select: { name: true } } } } },
+          },
+        },
+      },
+      vendor: { include: { user: { select: { name: true } } } },
+      events: { orderBy: { at: 'asc' } },
+      user: { select: { name: true, mobileNumber: true } },
+    },
+    orderBy: { orderDate: 'desc' },
+    take: 200,
+  });
+
+  res.status(200).json({
+    success: true,
+    orders: orders.map((order) => ({
+      ...toWireOrder(order),
+      buyer_name: order.user?.name ?? '',
+      buyer_mobile: order.user?.mobileNumber ?? '',
+    })),
+  });
+};
+
 
 /**
  * Issues a one-time temporary password for an account.

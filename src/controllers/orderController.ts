@@ -58,8 +58,11 @@ export function toWireOrder(order: OrderRecord) {
     id: order.id,
     order_no: orderNumber({ id: order.id, orderDate: order.orderDate, orderNo: order.orderNo }),
     status: order.status.toLowerCase(),
-    // Decision A4: the farmer UI folds `confirmed` into `pending`.
-    display_status: order.status === 'CONFIRMED' ? 'pending' : order.status.toLowerCase(),
+    // The farmer sees the real state. Folding `confirmed` back into `pending`
+    // made an accepted order look untouched, which is exactly the "status never
+    // updates" report: the vendor had moved it and the buyer was shown the old
+    // one. The list and the four-step progress both read this field.
+    display_status: order.status.toLowerCase(),
     payment_mode: order.paymentMethod.toLowerCase() === 'direct' ? 'direct' : 'cod',
     placed_via: order.placedVia === 'voice' ? 'voice' : 'touch',
     total_amount: Math.round(order.totalAmount),

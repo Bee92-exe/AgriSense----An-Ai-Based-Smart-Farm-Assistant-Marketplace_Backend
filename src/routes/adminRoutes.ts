@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   listLogs,
+  listOrders,
   listProducts,
   listUsers,
   listVendors,
@@ -43,6 +44,7 @@ router.post(
   resetUserPassword,
 );
 router.get('/logs', listLogs);
+router.get('/orders', listOrders);
 router.get('/products', listProducts);
 
 export default router;
