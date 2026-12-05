@@ -605,7 +605,10 @@ async function seedSourcesFromEnv(): Promise<void> {
         name: hostOf(url),
         url,
         type: 'news_portal',
-        format: inferSourceFormat(url) as string,
+        // `RSS_FEEDS` holds feeds by definition. Inferring from the path got
+        // `?feed=rss2` wrong — it stored `scrape`, and the collector then sent
+        // an RSS document to the HTML listing parser and imported nothing.
+        format: 'rss' as string,
       })),
       ...listings.map((url) => ({
         name: 'কৃষি বার্তা ২৪',

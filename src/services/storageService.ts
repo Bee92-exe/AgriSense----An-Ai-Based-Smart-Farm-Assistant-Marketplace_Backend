@@ -555,6 +555,9 @@ export async function deleteAvatarImage(
         {
           method: 'DELETE',
           headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` },
+          // Bounded like every other storage call: a stalled delete would hold
+          // the avatar update that awaits it.
+          signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
         },
       );
       return response.ok;

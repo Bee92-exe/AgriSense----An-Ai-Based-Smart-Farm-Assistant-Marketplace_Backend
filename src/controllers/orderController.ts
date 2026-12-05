@@ -242,18 +242,28 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
 
   // The vendor's bell is how a shop learns about an order, since nothing is
   // pushed and the dashboard is not always open.
+  // The lookup is inside the try, not just the notify call: the order and its
+  // stock decrement have already committed, so a failure here would return 500
+  // for an order that exists, and the client would place another one.
   if (vendorId) {
-    const shop = await prisma.vendor.findUnique({
-      where: { id: vendorId },
-      select: { userId: true },
-    });
-    if (shop) {
-      await notify({
-        userId: shop.userId,
-        kind: 'order',
-        titleBn: 'নতুন অর্ডার এসেছে',
-        bodyBn: `অর্ডার ${created.orderNo ?? ''} — ৳${Math.round(totalAmount)}`,
+    try {
+      const shop = await prisma.vendor.findUnique({
+        where: { id: vendorId },
+        select: { userId: true },
       });
+      if (shop) {
+        await notify({
+          userId: shop.userId,
+          kind: 'order',
+          titleBn: 'নতুন অর্ডার এসেছে',
+          bodyBn: `অর্ডার ${created.orderNo ?? ''} — ৳${Math.round(totalAmount)}`,
+        });
+      }
+    } catch (error) {
+      console.error(
+        '[orders] order notification failed:',
+        error instanceof Error ? error.message : error,
+      );
     }
   }
 

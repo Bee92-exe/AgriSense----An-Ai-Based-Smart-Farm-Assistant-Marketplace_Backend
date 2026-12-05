@@ -495,9 +495,19 @@ export const ingestNews = async (_req: AuthRequest, res: Response): Promise<void
   });
 };
 
-/** Only the five characters that would break the document, not HTML encoding. */
+/**
+ * Escapes what would break the document, and drops what XML 1.0 cannot carry
+ * at all.
+ *
+ * XML 1.0 has no representation for most C0 control characters, and one of them
+ * in one summary makes the entire feed malformed — every subscriber loses the
+ * feed, not just that item. Unpaired surrogates are equally unwritable.
+ */
 function xmlText(value: string): string {
   return value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
+    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

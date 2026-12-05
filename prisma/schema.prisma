@@ -169,6 +169,9 @@ model Vendor {
   products Product[]
   orders   Order[]
 
+  /// Lots this vendor is currently winning.
+  currentBids CropLot[] @relation("LotCurrentBidder")
+
   /// Aggregate of `VendorRating`, recomputed on every new rating.
   rating      Float          @default(0)
   ratingCount Int            @default(0)
@@ -776,6 +779,10 @@ model CropLot {
 
   currentBidPerMaund Float?
   currentBidderId    String?   @db.Uuid
+  /// Set null rather than cascade: removing a vendor's account must not delete
+  /// the lot, and a dangling id here made settlement fail when it tried to read
+  /// the winner.
+  currentBidder      Vendor?   @relation("LotCurrentBidder", fields: [currentBidderId], references: [id], onDelete: SetNull)
   /// Set on every accepted bid: the lot closes 60 s after it.
   bidClosesAt        DateTime?
 

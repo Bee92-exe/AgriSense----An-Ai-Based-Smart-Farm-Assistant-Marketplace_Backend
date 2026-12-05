@@ -139,13 +139,17 @@ async function recordSourceRun(
  * paused is not collected again by a fallback.
  */
 async function resolveSources(): Promise<{ feeds: SourceRef[]; listings: SourceRef[] }> {
-  const rows = await prisma.newsSource.findMany({
-    where: { active: true },
-    select: { id: true, url: true, format: true },
+  // Every row, active or not: the fallback must stop the moment the table has
+  // been seeded. Querying only active rows meant that pausing every source —
+  // which is how an admin switches collection off — looked like an empty table
+  // and brought the env list back.
+  const all = await prisma.newsSource.findMany({
+    select: { id: true, url: true, format: true, active: true },
     orderBy: { createdAt: 'asc' },
   });
+  const rows = all.filter((row) => row.active);
 
-  if (rows.length > 0) {
+  if (all.length > 0) {
     return {
       feeds: rows.filter((row) => row.format === 'rss').map((row) => ({ id: row.id, url: row.url })),
       listings: rows

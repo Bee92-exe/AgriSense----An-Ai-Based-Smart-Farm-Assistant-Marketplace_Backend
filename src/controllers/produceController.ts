@@ -490,6 +490,10 @@ export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
         id: lot.id,
         status: 'ACTIVE',
         expiresAt: { gt: now },
+        // The price the bid was checked against. A farmer may raise the asking
+        // price while the lot has no bids, and without this the bid validated
+        // against the old figure would still be accepted.
+        askingPricePerMaund: lot.askingPricePerMaund,
         ...(lot.currentBidPerMaund == null
           ? { currentBidPerMaund: null }
           : { currentBidPerMaund: lot.currentBidPerMaund }),
@@ -578,6 +582,16 @@ export async function adminRemoveLot(req: AuthRequest, res: Response): Promise<v
     throw new AppError(409, 'lot_closed', 'Only a live lot can be removed', undefined, 'শুধু চলমান নিলামের ফসল সরানো যায়।');
   }
 
-  await prisma.cropLot.update({ where: { id: lot.id }, data: { status: 'WITHDRAWN' } });
+  // Conditional: settlement can commit SOLD and create the sale between the read
+  // above and this write, and an id-only update would mark a sold lot withdrawn
+  // while the sale stands.
+  const removed = await prisma.cropLot.updateMany({
+    where: { id: lot.id, status: 'ACTIVE' },
+    data: { status: 'WITHDRAWN' },
+  });
+  if (removed.count === 0) {
+    throw new AppError(409, 'lot_closed', 'The lot was sold before it could be removed', undefined, 'নিলাম শেষ হয়ে গেছে।');
+  }
+
   res.json({ success: true, messageBn: 'ফসলটি নিলাম থেকে সরানো হয়েছে।' });
 }
