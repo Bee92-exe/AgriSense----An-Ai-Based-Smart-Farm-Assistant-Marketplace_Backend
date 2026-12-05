@@ -16,6 +16,8 @@ import {
   updateProduct,
 } from '../controllers/vendorController';
 import { authenticateToken, requireActiveAccount, requireRole } from '../middleware/authMiddleware';
+import { validateBody } from '../middleware/validate';
+import { emptyProductPhotoBody } from '../validation/vendor';
 
 /** `/api/vendor` — the signed-in shop's own console. */
 const router = Router();
@@ -50,6 +52,9 @@ router.post('/products', addProduct);
 router.post(
   '/products/image',
   productPhotoUpload.single('image'),
+  // Runs after multer, which is what turns the multipart parts into req.body:
+  // before it there is nothing to validate.
+  validateBody(emptyProductPhotoBody),
   uploadProductImage,
 );
 router.put('/products/:id', updateProduct);

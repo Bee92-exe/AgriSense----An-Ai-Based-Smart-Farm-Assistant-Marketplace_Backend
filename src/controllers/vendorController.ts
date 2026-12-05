@@ -3,7 +3,7 @@ import { Jimp } from 'jimp';
 import prisma from '../config/db';
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
-import { isCompleteWebp, readImageDimensions } from '../lib/imageFormat';
+import { readImageDimensions, readWebpDimensions } from '../lib/imageFormat';
 import { canonicalProductCategory } from '../lib/productCategory';
 import { uploadPublicImage } from '../services/storageService';
 import type { AuthRequest } from '../middleware/authMiddleware';
@@ -260,20 +260,29 @@ export const uploadProductImage = async (
     'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।',
   );
 
-  if (type === 'webp') {
-    if (!isCompleteWebp(file.buffer)) throw unreadable;
-  } else {
-    const size = readImageDimensions(file.buffer);
-    if (!size) throw unreadable;
-    if (size.width * size.height * size.bytesPerPixel > MAX_PRODUCT_PHOTO_DECODED_BYTES) {
-      throw new AppError(
-        400,
-        'validation_error',
-        'That photo is too large — choose a smaller one',
-        [{ field: 'image', message: 'That photo is too large', message_bn: 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।' }],
-        'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।',
-      );
-    }
+  // Jimp has no WebP plugin, so a WebP's dimensions come from its container
+  // header instead of a decode. Either way the bitmap size is known before the
+  // bytes are stored: a 5 MB WebP can declare a canvas that decodes to
+  // gigabytes, which a payload check alone would let through.
+  const size =
+    type === 'webp'
+      ? readWebpDimensions(file.buffer)
+      : readImageDimensions(file.buffer);
+  if (!size) throw unreadable;
+
+  if (size.width * size.height * size.bytesPerPixel > MAX_PRODUCT_PHOTO_DECODED_BYTES) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'That photo is too large — choose a smaller one',
+      [{ field: 'image', message: 'That photo is too large', message_bn: 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।' }],
+      'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।',
+    );
+  }
+
+  // WebP cannot be decoded here, so its container parse above is the proof that
+  // it holds an image; every other format is decoded to prove it has pixels.
+  if (type !== 'webp') {
     try {
       const decoded = await Jimp.fromBuffer(file.buffer);
       if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');
