@@ -84,6 +84,9 @@ export const listNews = async (req: AuthRequest, res: Response): Promise<void> =
 
   const where = {
     status: 'PUBLISHED' as const,
+    // An admin takedown, not a status change: the row keeps its publication so
+    // restoring it needs no second publish step.
+    hidden: false,
     ...(crop ? { crop } : {}),
     ...(category ? { category } : {}),
   };
@@ -126,7 +129,7 @@ export const listNews = async (req: AuthRequest, res: Response): Promise<void> =
 
 export const getNews = async (req: AuthRequest, res: Response): Promise<void> => {
   const item = await prisma.newsItem.findUnique({ where: { id: String(req.params.id) } });
-  if (!item || item.status !== 'PUBLISHED') {
+  if (!item || item.status !== 'PUBLISHED' || item.hidden) {
     throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
   }
 
@@ -179,13 +182,14 @@ export const getNewsImage = async (req: AuthRequest, res: Response): Promise<voi
   const index = Number(req.params.index);
   const item = await prisma.newsItem.findUnique({
     where: { id: String(req.params.id) },
-    select: { imageUrls: true, status: true },
+    select: { imageUrls: true, status: true, hidden: true },
   });
-  // Draft and archived rows keep their pictures on the same public path, so the
-  // gate is here rather than in the router.
+  // Draft, archived and taken-down rows keep their pictures on the same public
+  // path, so the gate is here rather than in the router.
   if (
     !item ||
     item.status !== 'PUBLISHED' ||
+    item.hidden ||
     !Number.isInteger(index) ||
     index < 0 ||
     index >= item.imageUrls.length
@@ -309,11 +313,11 @@ export const saveNews = async (req: AuthRequest, res: Response): Promise<void> =
 
   const item = await prisma.newsItem.findUnique({
     where: { id: newsId },
-    select: { status: true },
+    select: { status: true, hidden: true },
   });
-  // The item may have been archived after the farmer opened it. Refusing is
-  // clearer than a saved row that no longer has a page behind it.
-  if (!item || item.status !== 'PUBLISHED') {
+  // The item may have been archived or taken down after the farmer opened it.
+  // Refusing is clearer than a saved row that no longer has a page behind it.
+  if (!item || item.status !== 'PUBLISHED' || item.hidden) {
     throw new AppError(404, 'not_found', 'News item not found', undefined, 'খবরটি পাওয়া যায়নি।');
   }
 
@@ -346,7 +350,10 @@ export const listSavedNews = async (req: AuthRequest, res: Response): Promise<vo
   const limit = Math.min(50, Math.max(1, Number(req.query.limit ?? 20) || 20));
   // Filtered through the relation, so an item archived after it was saved drops
   // out of the list instead of opening a page that 404s.
-  const where = { userId, news: { status: 'PUBLISHED' as const } };
+  const where = {
+    userId,
+    news: { status: 'PUBLISHED' as const, hidden: false },
+  };
 
   const [saves, total] = await Promise.all([
     prisma.newsSave.findMany({

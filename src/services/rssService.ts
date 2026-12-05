@@ -14,7 +14,55 @@ export interface RssItem {
   title: string;
   link: string;
   summary: string;
+  imageUrl: string | null;
   publishedAt: Date | null;
+}
+
+/**
+ * The item's own picture, wherever the feed puts it.
+ *
+ * General feeds rarely write an `<img>` into the description; the picture is a
+ * sibling element instead (`media:content`, `media:thumbnail`, or an
+ * `<enclosure>`), and ignoring those was why every RSS story reached the app
+ * without a photo. Order matters: a full-size `media:content` is preferred to a
+ * thumbnail, which is preferred to an inline image in the description.
+ */
+function firstImage(block: string): string | null {
+  const content = /<media:content\b[^>]*>/gi;
+  for (const tag of block.matchAll(content)) {
+    const attributes = tag[0];
+    const url = /\burl="([^"]+)"/i.exec(attributes)?.[1];
+    if (!url) continue;
+    // A media:content without a type is treated as an image; one that declares
+    // audio or video is not a picture and must not be used as the card's art.
+    if (/\btype="([^"]+)"/i.exec(attributes)?.[1]?.startsWith('image/') === false) {
+      continue;
+    }
+    return url;
+  }
+
+  const thumbnail = /<media:thumbnail\b[^>]*\burl="([^"]+)"/i.exec(block)?.[1];
+  if (thumbnail) return thumbnail;
+
+  const enclosure = /<enclosure\b[^>]*>/i.exec(block)?.[0] ?? '';
+  if (/\btype="image\//i.test(enclosure)) {
+    const url = /\burl="([^"]+)"/i.exec(enclosure)?.[1];
+    if (url) return url;
+  }
+
+  return /<img\b[^>]*\bsrc="([^"]+)"/i.exec(block)?.[1] ?? null;
+}
+
+/** Only an absolute http(s) picture is usable; anything else is dropped. */
+function absoluteImage(raw: string | null): string | null {
+  if (!raw) return null;
+  const decoded = decodeEntities(raw).trim();
+  if (!/^https?:\/\//i.test(decoded)) return null;
+  try {
+    return new URL(decoded).toString();
+  } catch {
+    return null;
+  }
 }
 
 function firstTag(block: string, ...names: string[]): string {
@@ -48,6 +96,7 @@ export function parseRss(xml: string): RssItem[] {
       title: title.slice(0, 190),
       link,
       summary: summary || title,
+      imageUrl: absoluteImage(firstImage(block)),
       publishedAt:
         parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : null,
     });

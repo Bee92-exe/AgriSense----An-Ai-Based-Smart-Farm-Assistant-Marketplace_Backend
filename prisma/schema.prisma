@@ -146,6 +146,9 @@ model Farmer {
   /// Harvest being sold through the produce auction (farmers are sellers too).
   cropLots  CropLot[]
   cropSales CropSale[]
+
+  /// Saved crop advice, so a farmer can come back to the answer they got.
+  cropRecommendations CropRecommendation[]
 }
 
 model Vendor {
@@ -236,7 +239,9 @@ model AdminAuditLog {
   actor      User     @relation("AdminAuditActor", fields: [actorId], references: [id], onDelete: Cascade)
   action     String   @db.VarChar(40)
   targetType String   @db.VarChar(20)
-  targetId   String   @db.Uuid
+  /// The affected row. Null for a platform-wide action (a settings change, a
+  /// collection run) where no single row is the target.
+  targetId   String?  @db.Uuid
   reason     String?  @db.Text
   message    String   @db.VarChar(500)
   createdAt  DateTime @default(now())
@@ -276,16 +281,20 @@ model Diagnosis {
 // ------------------------------------------
 
 model Product {
-  id          String   @id @default(uuid()) @db.Uuid
-  name        String   @db.VarChar(160)
-  category    String   @db.VarChar(60)
-  description String?  @db.Text
+  id          String  @id @default(uuid()) @db.Uuid
+  name        String  @db.VarChar(160)
+  category    String  @db.VarChar(60)
+  description String? @db.Text
   price       Float
   stockLevel  Int
-  rating      Float    @default(0.0)
-  imageUrl    String?  @db.Text
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  rating      Float   @default(0.0)
+  imageUrl    String? @db.Text
+
+  /// Taken off the marketplace by an admin. Kept rather than deleted: the
+  /// listing may be referenced by past orders, and hiding is reversible.
+  hidden    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   vendorId String @db.Uuid
   vendor   Vendor @relation(fields: [vendorId], references: [id], onDelete: Cascade)
@@ -437,6 +446,10 @@ model NewsItem {
   isUrgent          Boolean      @default(false)
   status            NewsStatus   @default(DRAFT)
 
+  /// Pulled off the farmer feed by an admin. The row is kept so the action is
+  /// reversible and the audit log still points at something.
+  hidden Boolean @default(false)
+
   /// Feed GUID/link, so re-running the ingest cannot duplicate an item.
   externalId String? @unique @db.VarChar(300)
 
@@ -444,10 +457,10 @@ model NewsItem {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
-  authorId          String?      @db.Uuid
-  author            User?        @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
-  reads             NewsRead[]
-  saves             NewsSave[]
+  authorId String?    @db.Uuid
+  author   User?      @relation("NewsAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  reads    NewsRead[]
+  saves    NewsSave[]
 
   @@index([status, publishedAt])
   @@index([category])
@@ -491,13 +504,13 @@ model KnowledgeChunk {
   /// `dbgenerated`, not `uuid()`: the default is hand-written SQL in the RAG
   /// migration, and `uuid()` makes Prisma treat the database default as drift
   /// and drop it — which breaks `seed:knowledge`, whose INSERT omits `id`.
-  id        String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  chunkId   String                 @unique @map("chunk_id") @db.VarChar(100)
-  crop      String                 @db.VarChar(80)
-  disease   String                 @db.VarChar(160)
-  diseaseId String?                @map("disease_id") @db.VarChar(80)
-  diseaseBn String                 @map("disease_bn") @db.VarChar(160)
-  content   String                 @db.Text
+  id        String                      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chunkId   String                      @unique @map("chunk_id") @db.VarChar(100)
+  crop      String                      @db.VarChar(80)
+  disease   String                      @db.VarChar(160)
+  diseaseId String?                     @map("disease_id") @db.VarChar(80)
+  diseaseBn String                      @map("disease_bn") @db.VarChar(160)
+  content   String                      @db.Text
   metadata  Json?
   embedding Unsupported("vector(768)")?
   createdAt DateTime                    @default(now()) @map("created_at")
@@ -810,4 +823,78 @@ model CropSale {
 
   @@index([farmerId])
   @@index([vendorId])
+}
+
+// ------------------------------------------
+// Admin moderation and collection controls
+// ------------------------------------------
+
+/// A news feed or listing page the collector reads.
+///
+/// The env vars (`RSS_FEEDS`, `NEWS_SCRAPE_URLS`) remain the values a deploy
+/// starts from; this table is what an admin edits at runtime, so the collector
+/// reads the table and falls back to the env only while the table is empty.
+model NewsSource {
+  id     String  @id @default(uuid()) @db.Uuid
+  name   String  @db.VarChar(160)
+  url    String  @db.Text
+  /// Display grouping the console shows: government | research | news_portal.
+  type   String  @default("news_portal") @db.VarChar(30)
+  /// How to read it: `rss` for a feed, `scrape` for a listing page with no feed.
+  format String  @default("rss") @db.VarChar(10)
+  active Boolean @default(true)
+
+  lastRunAt    DateTime?
+  lastRunOk    Boolean?
+  lastError    String?   @db.Text
+  itemsLastRun Int       @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([active])
+}
+
+/// The single row of platform switches the admin console edits.
+///
+/// A singleton rather than a key/value table: every field has a type, and there
+/// is no path for a typo to create a third setting nobody reads.
+model PlatformSetting {
+  id                      String   @id @default("singleton") @db.VarChar(20)
+  /// Commission the platform takes, used to derive `commission30` on the
+  /// dashboard. There is no commission column on an order, so the figure is
+  /// this percentage of the thirty-day GMV and is labelled as such.
+  commissionPercent       Int      @default(5)
+  autoApproveFarmers      Boolean  @default(false)
+  maintenance             Boolean  @default(false)
+  supportPhone            String   @default("") @db.VarChar(30)
+  broadcastBanner         String   @default("") @db.Text
+  /// Hours between collection runs (1–24). The scheduler reads this.
+  collectionIntervalHours Int      @default(24)
+  collectionEnabled       Boolean  @default(true)
+  /// Set once the env-configured sources have been copied into the table, so an
+  /// admin who removes them all does not get them back on the next page load.
+  sourcesSeeded           Boolean  @default(false)
+  updatedAt               DateTime @updatedAt
+}
+
+/// One saved crop recommendation.
+///
+/// The ranking itself stays a rule table; this records the answer that was
+/// shown, including whether the forecast was part of it, so the history screen
+/// shows what the farmer actually saw rather than a re-run that may differ.
+model CropRecommendation {
+  id       String @id @default(uuid()) @db.Uuid
+  farmerId String @db.Uuid
+  farmer   Farmer @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+
+  district        String   @db.VarChar(120)
+  soilType        String   @db.VarChar(60)
+  season          String   @db.VarChar(40)
+  weatherIncluded Boolean  @default(false)
+  /// The ranked results exactly as the API returned them.
+  results         Json
+  createdAt       DateTime @default(now())
+
+  @@index([farmerId, createdAt])
 }

@@ -1,63 +1,62 @@
 import prisma from '../config/db';
 import { env } from '../config/env';
-import { HOUR_MS, msUntilNextHour } from '../lib/dailyClock';
+import { HOUR_MS } from '../lib/dailyClock';
 import { startNewsIngest } from './newsIngest';
 
-/// If the newest row is younger than this, the startup catch-up leaves the
-/// schedule alone. 20h rather than 24h so a restart just before the daily hour
-/// does not skip a day.
-const CATCH_UP_WINDOW_MS = 20 * HOUR_MS;
+/// How often the collector asks whether it is due. A setting changed in the
+/// console takes effect within this window, without a restart.
+const CHECK_INTERVAL_MS = 15 * 60_000;
 
 /**
- * Runs the Krishi Barta ingest once a day inside the API process.
+ * Runs the news collector inside the API process on the interval the admin
+ * console sets (1–24 hours, or paused).
  *
  * The project deploys as a single `api` container, so an in-process timer needs
  * no cron host and no extra credentials. The run itself is not awaited: it is
  * throttled by design, reports through the log, and shares one single-flight
  * guard with the manual ADMIN route so the two can never overlap.
+ *
+ * Due-ness is decided from the newest ingested row rather than from a timer that
+ * was armed at boot: a setting changed in the console, a restart, and a failed
+ * run all converge on "is there a fresh story?" instead of each holding its own
+ * idea of the schedule.
  */
 export function startNewsScheduler(): void {
   if (!env.NEWS_INGEST_ENABLED || env.NODE_ENV === 'test') return;
 
-  const run = (reason: string): void => {
-    if (!startNewsIngest(reason)) {
-      console.log(`[news] ingest already running; skipped (${reason})`);
-    }
-  };
-
-  const scheduleNext = (delayMs: number): void => {
-    const timer = setTimeout(() => {
-      run('scheduled');
-      scheduleNext(msUntilNextHour(env.NEWS_INGEST_HOUR));
-    }, delayMs);
-    // Never hold the process open just for the timer; the HTTP server does that.
-    timer.unref();
-  };
-
-  void (async () => {
-    // A deploy must not leave Krishi Barta a day behind, so an empty or stale
-    // table is filled immediately instead of waiting for tomorrow's hour.
+  const tick = async (): Promise<void> => {
     try {
-      const newest = await prisma.newsItem.findFirst({
-        // Only ingested rows count as evidence of a refresh. An expert draft
-        // written this morning says nothing about whether the feeds were read,
-        // and treating it as proof would skip the catch-up entirely.
-        where: { externalId: { not: null } },
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
+      const settings = await prisma.platformSetting.findUnique({
+        where: { id: 'singleton' },
       });
-      if (!newest || Date.now() - newest.createdAt.getTime() > CATCH_UP_WINDOW_MS) {
-        run('startup catch-up');
+      const enabled = settings?.collectionEnabled ?? true;
+      const intervalHours = settings?.collectionIntervalHours ?? 24;
+
+      if (enabled) {
+        const newest = await prisma.newsItem.findFirst({
+          // Only ingested rows count as evidence of a refresh. An expert draft
+          // written this morning says nothing about whether feeds were read.
+          where: { externalId: { not: null } },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        });
+
+        const due = Date.now() - intervalHours * HOUR_MS;
+        const stale = !newest || newest.createdAt.getTime() < due;
+        if (stale && !startNewsIngest('scheduled')) {
+          console.log('[news] ingest already running; skipped (scheduled)');
+        }
       }
     } catch (error) {
       console.error(
-        '[news] startup catch-up skipped:',
+        '[news] schedule check skipped:',
         error instanceof Error ? error.message : error,
       );
     }
 
-    const wait = msUntilNextHour(env.NEWS_INGEST_HOUR);
-    console.log(`[news] next daily ingest in ${Math.round(wait / 60_000)} min`);
-    scheduleNext(wait);
-  })();
+    // Never hold the process open just for the timer; the HTTP server does that.
+    setTimeout(() => void tick(), CHECK_INTERVAL_MS).unref();
+  };
+
+  void tick();
 }

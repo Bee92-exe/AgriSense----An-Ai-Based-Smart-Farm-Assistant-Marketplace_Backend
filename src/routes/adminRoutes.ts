@@ -1,12 +1,24 @@
 import { Router } from 'express';
 import {
+  getSchedule,
+  getSettings,
+  listContent,
   listLogs,
   listProducts,
+  listSources,
   listUsers,
   listVendors,
   overview,
   rejectVendor,
+  removeSource,
   resetUserPassword,
+  runCollectionNow,
+  saveSettings,
+  saveSource,
+  setContentHidden,
+  setProductHidden,
+  setSchedule,
+  setSourceActive,
   setUserStatus,
   suspendVendor,
   verifyVendor,
@@ -44,5 +56,20 @@ router.post(
 );
 router.get('/logs', listLogs);
 router.get('/products', listProducts);
+router.patch('/products/:id/hidden', setProductHidden);
+
+// News moderation and the collector's controls. Orders are added by the staff
+// console work in a separate change and are deliberately absent here.
+router.get('/content', listContent);
+router.patch('/content/:id/hidden', setContentHidden);
+router.get('/sources', listSources);
+router.post('/sources', saveSource);
+router.patch('/sources/:id/active', setSourceActive);
+router.delete('/sources/:id', removeSource);
+router.get('/schedule', getSchedule);
+router.put('/schedule', setSchedule);
+router.post('/collect', runCollectionNow);
+router.get('/settings', getSettings);
+router.put('/settings', saveSettings);
 
 export default router;

@@ -139,10 +139,12 @@ export const createOrder = async (req: AuthRequest, res: Response): Promise<void
   }
 
   const products = await prisma.product.findMany({
-    where: { id: { in: items.map((item) => item.productId) } },
+    // A taken-down listing is as unavailable as a deleted one, and checking that
+    // here is what stops a cart built before the takedown from being ordered.
+    where: { id: { in: items.map((item) => item.productId) }, hidden: false },
   });
   if (products.length !== items.length) {
-    throw new AppError(400, 'validation_error', 'A product in the cart no longer exists', undefined, 'কার্টের একটি পণ্য আর পাওয়া যাচ্ছে না।');
+    throw new AppError(400, 'validation_error', 'A product in the cart is no longer available', undefined, 'কার্টের একটি পণ্য আর পাওয়া যাচ্ছে না।');
   }
 
   const vendorIds = new Set(products.map((product) => product.vendorId));

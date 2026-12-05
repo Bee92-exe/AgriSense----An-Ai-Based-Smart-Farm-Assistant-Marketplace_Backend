@@ -1,4 +1,6 @@
 import { Response } from 'express';
+import { Prisma } from '../generated/prisma/client';
+import prisma from '../config/db';
 import { AppError } from '../lib/errors';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { knownDistricts } from '../services/weatherService';
@@ -81,7 +83,7 @@ export const getDistricts = (_req: AuthRequest, res: Response): void => {
   res.status(200).json({ success: true, districts });
 };
 
-export const recommendCrops = (req: AuthRequest, res: Response): void => {
+export const recommendCrops = async (req: AuthRequest, res: Response): Promise<void> => {
   const { district, soil_type: soilType, season } = req.body as Record<string, string | undefined>;
   const chosenSeason = (season ?? '').trim();
   const chosenSoil = (soilType ?? '').trim();
@@ -123,27 +125,94 @@ export const recommendCrops = (req: AuthRequest, res: Response): void => {
       score: Math.round(entry.score * 100) / 100,
     }));
 
+  // Saved so the farmer can return to the answer they were shown. A failed save
+  // must not cost them the advice, so the insert is best-effort: without a
+  // farmer profile (an admin or an expert asking) there is nothing to save, and
+  // the answer is still returned.
+  let adviceId = `local_${Date.now()}`;
+  let createdAt = new Date();
+  const userId = req.user?.id;
+  if (userId) {
+    try {
+      const farmer = await prisma.farmer.findUnique({
+        where: { userId },
+        select: { id: true },
+      });
+      if (farmer) {
+        const saved = await prisma.cropRecommendation.create({
+          data: {
+            farmerId: farmer.id,
+            district: district.trim(),
+            soilType: chosenSoil,
+            season: chosenSeason,
+            // Honest: this rule table does not read the forecast yet.
+            weatherIncluded: false,
+            results: results as unknown as Prisma.InputJsonValue,
+          },
+        });
+        adviceId = saved.id;
+        createdAt = saved.createdAt;
+      }
+    } catch {
+      // The advice is the answer; history is a convenience.
+    }
+  }
+
   res.status(200).json({
     success: true,
     advice: {
-      id: `local_${Date.now()}`,
+      id: adviceId,
       // Honest: the rule table does not read the forecast yet.
       weather_included: false,
       results,
       district,
       soil_type: chosenSoil,
       season: chosenSeason,
-      created_at: new Date().toISOString(),
+      created_at: createdAt.toISOString(),
     },
   });
 };
 
 /**
- * History is not persisted yet — `shortcut: no recommendation history table,
- * upgrade when the profile screen needs past answers`.
+ * The farmer's saved crop advice, newest first.
+ *
+ * Stored rather than recomputed: the history screen shows the answer that was
+ * actually given, including whether the forecast was part of it, which a re-run
+ * of the rule table could not promise.
  */
-export const savedRecommendations = (_req: AuthRequest, res: Response): void => {
-  res.status(200).json({ success: true, recommendations: [] });
+export const savedRecommendations = async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user?.id;
+  if (!userId) {
+    throw new AppError(401, 'unauthenticated', 'Authentication required');
+  }
+
+  const farmer = await prisma.farmer.findUnique({
+    where: { userId },
+    select: { id: true },
+  });
+  if (!farmer) {
+    res.status(200).json({ success: true, recommendations: [] });
+    return;
+  }
+
+  const rows = await prisma.cropRecommendation.findMany({
+    where: { farmerId: farmer.id },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+  });
+
+  res.status(200).json({
+    success: true,
+    recommendations: rows.map((row) => ({
+      id: row.id,
+      weather_included: row.weatherIncluded,
+      results: row.results,
+      district: row.district,
+      soil_type: row.soilType,
+      season: row.season,
+      created_at: row.createdAt.toISOString(),
+    })),
+  });
 };
 
 const CALENDARS: Record<string, Array<{ activity: string; start_month: number; end_month: number; note_bn: string }>> = {

@@ -135,6 +135,9 @@ export const getAllProducts = async (req: Request, res: Response): Promise<void>
   }
 
   const where = {
+    // A listing an admin took down is not on the shelf. It stays in the database
+    // so past orders still resolve and the takedown is reversible.
+    hidden: false,
     ...(categoryFilter ? { category: { in: categoryFilter } } : {}),
     ...(text ? { name: { contains: text, mode: 'insensitive' as const } } : {}),
     ...(Number.isFinite(priceMin) || Number.isFinite(priceMax)
@@ -184,7 +187,7 @@ export const getProductById = async (req: Request, res: Response): Promise<void>
     where: { id: String(req.params.id) },
     include: vendorInclude,
   });
-  if (!product) {
+  if (!product || product.hidden) {
     throw new AppError(404, 'not_found', 'Product not found', undefined, 'পণ্যটি পাওয়া যায়নি।');
   }
   res.status(200).json({ success: true, product: toWireProduct(product) });
