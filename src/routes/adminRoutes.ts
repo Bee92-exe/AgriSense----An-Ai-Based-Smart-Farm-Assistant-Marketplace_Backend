@@ -4,6 +4,7 @@ import {
   getSettings,
   listContent,
   listLogs,
+  listOrders,
   listProducts,
   listSources,
   listUsers,
@@ -55,6 +56,7 @@ router.post(
   resetUserPassword,
 );
 router.get('/logs', listLogs);
+router.get('/orders', listOrders);
 router.get('/products', listProducts);
 router.patch('/products/:id/hidden', setProductHidden);
 

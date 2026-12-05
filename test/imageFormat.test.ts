@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isCompleteWebp, readImageDimensions } from '../src/lib/imageFormat';
+import { isCompleteWebp, readImageDimensions, readWebpDimensions } from '../src/lib/imageFormat';
 
 /** A RIFF/WebP header whose declared length matches the buffer. */
 function webp(totalLength: number, declaredLength = totalLength): Buffer {
@@ -103,5 +103,102 @@ describe('readImageDimensions', () => {
 
   it('returns null for bytes it cannot read', () => {
     expect(readImageDimensions(Buffer.alloc(40))).toBeNull();
+  });
+});
+
+/** Wraps a chunk payload in a RIFF/WebP container whose lengths are consistent. */
+function webpContainer(fourcc: string, payload: Buffer): Buffer {
+  const total = 20 + payload.length;
+  const buffer = Buffer.alloc(total);
+  buffer.write('RIFF', 0, 'ascii');
+  buffer.writeUInt32LE(total - 8, 4);
+  buffer.write('WEBP', 8, 'ascii');
+  buffer.write(fourcc, 12, 'ascii');
+  buffer.writeUInt32LE(payload.length, 16);
+  payload.copy(buffer, 20);
+  return buffer;
+}
+
+/** Lossy WebP: frame tag, the 0x9d012a start code, then 14-bit dimensions. */
+function webpVp8(width: number, height: number): Buffer {
+  const payload = Buffer.alloc(10);
+  payload[3] = 0x9d;
+  payload[4] = 0x01;
+  payload[5] = 0x2a;
+  payload.writeUInt16LE(width, 6);
+  payload.writeUInt16LE(height, 8);
+  return webpContainer('VP8 ', payload);
+}
+
+/** Lossless WebP: 0x2f signature, then width-1 and height-1 in 14 bits each. */
+function webpVp8l(width: number, height: number): Buffer {
+  const payload = Buffer.alloc(5);
+  payload[0] = 0x2f;
+  payload.writeUInt32LE(((width - 1) | ((height - 1) << 14)) >>> 0, 1);
+  return webpContainer('VP8L', payload);
+}
+
+/** Extended WebP: flags, then 3-byte canvas width-1 and height-1. */
+function webpVp8x(width: number, height: number): Buffer {
+  const payload = Buffer.alloc(10);
+  payload.writeUIntLE(width - 1, 4, 3);
+  payload.writeUIntLE(height - 1, 7, 3);
+  return webpContainer('VP8X', payload);
+}
+
+describe('readWebpDimensions', () => {
+  it('reads a lossy VP8 frame', () => {
+    expect(readWebpDimensions(webpVp8(1280, 720))).toEqual({
+      width: 1280,
+      height: 720,
+      bytesPerPixel: 4,
+    });
+  });
+
+  it('reads a lossless VP8L frame', () => {
+    expect(readWebpDimensions(webpVp8l(1024, 768))).toEqual({
+      width: 1024,
+      height: 768,
+      bytesPerPixel: 4,
+    });
+  });
+
+  it('reads an extended VP8X canvas', () => {
+    expect(readWebpDimensions(webpVp8x(4032, 3024))).toEqual({
+      width: 4032,
+      height: 3024,
+      bytesPerPixel: 4,
+    });
+  });
+
+  it('rejects a container with a matching length but no image chunk', () => {
+    // The case isCompleteWebp accepts: a RIFF header, the right length, and
+    // nothing behind it. It is not an image and must not be stored as one.
+    expect(isCompleteWebp(webp(64))).toBe(true);
+    expect(readWebpDimensions(webp(64))).toBeNull();
+  });
+
+  it('rejects a chunk that claims more bytes than arrived', () => {
+    const buffer = webpVp8(640, 480);
+    buffer.writeUInt32LE(buffer.length, 16); // chunk size now overruns the file
+    expect(readWebpDimensions(buffer)).toBeNull();
+  });
+
+  it('rejects a lossy frame without its start code', () => {
+    const buffer = webpVp8(640, 480);
+    buffer[23] = 0x00;
+    expect(readWebpDimensions(buffer)).toBeNull();
+  });
+
+  it('exposes a WebP decompression bomb before it is stored', () => {
+    // 6000 x 6000 is 36 MP — a few hundred KB of WebP, 144 MB of RGBA.
+    const size = readWebpDimensions(webpVp8x(6000, 6000));
+    expect(size).not.toBeNull();
+    expect(size!.width * size!.height * size!.bytesPerPixel).toBeGreaterThan(96 * 1024 * 1024);
+  });
+
+  it('accepts a 1280x720 photo that fits the memory ceiling', () => {
+    const size = readWebpDimensions(webpVp8(1280, 720));
+    expect(size!.width * size!.height * size!.bytesPerPixel).toBeLessThan(96 * 1024 * 1024);
   });
 });

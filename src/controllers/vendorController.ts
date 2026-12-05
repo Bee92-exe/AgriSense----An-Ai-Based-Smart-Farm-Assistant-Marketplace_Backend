@@ -1,7 +1,9 @@
 import { Response } from 'express';
+import { Jimp } from 'jimp';
 import prisma from '../config/db';
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
+import { readImageDimensions, readWebpDimensions } from '../lib/imageFormat';
 import { canonicalProductCategory } from '../lib/productCategory';
 import {
   createCallRequest,
@@ -9,6 +11,7 @@ import {
   toWireCallRequest,
 } from '../services/callRequests';
 import { notify } from '../services/notifications';
+import { uploadPublicImage } from '../services/storageService';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { toWireOrder } from './orderController';
 import { toWireProduct } from './productController';
@@ -37,6 +40,35 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const LOW_STOCK_THRESHOLD = 10;
+
+/** Generous for a phone photo and small enough to stay inside one request. */
+const PRODUCT_PHOTO_LIMIT_BYTES = 5 * 1024 * 1024;
+
+/// Ceiling on the decoded bitmap, not the pixel count: a 16-bit RGBA PNG costs
+/// eight bytes per pixel where an 8-bit JPEG costs four. Matches the avatar
+/// rule, so a picture a vendor can use as a profile photo is also usable here.
+const MAX_PRODUCT_PHOTO_DECODED_BYTES = 96 * 1024 * 1024;
+
+/**
+ * The bytes, not the client's MIME header, decide the type: the stored object is
+ * served back from a static mount, so a mislabelled file would be rendered as
+ * whatever the browser guessed.
+ */
+function sniffProductPhoto(buffer: Buffer): 'jpg' | 'png' | 'webp' | null {
+  if (buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpg';
+  }
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buffer.length > 8 && buffer.subarray(0, 8).equals(pngMagic)) return 'png';
+  if (
+    buffer.length > 12 &&
+    buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('latin1') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
 
 /** Valid vendor transitions. Anything else is refused before a write happens. */
 const TRANSITIONS: Record<string, string[]> = {
@@ -187,6 +219,101 @@ export const getVendorProducts = async (req: AuthRequest, res: Response): Promis
   });
 
   res.status(200).json({ success: true, products: products.map(toWireProduct) });
+};
+
+/**
+ * Stores one listing photo and returns its public URL.
+ *
+ * The vendor previously had to paste a link from somewhere else, which produced
+ * listings whose "photo" was a news article URL. The upload is separate from the
+ * product write so a slow image never holds the form's JSON request open, and a
+ * failed upload leaves the product untouched.
+ */
+export const uploadProductImage = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<void> => {
+  const vendor = await vendorFor(requireUser(req));
+  const file = req.file;
+
+  if (!file || !file.buffer) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'An image is required',
+      [{ field: 'image', message: 'An image is required', message_bn: 'একটি ছবি দিন।' }],
+      'একটি ছবি দিন।',
+    );
+  }
+
+  if (file.size > PRODUCT_PHOTO_LIMIT_BYTES) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'Image must be 5 MB or smaller',
+      [{ field: 'image', message: 'Image must be 5 MB or smaller', message_bn: 'ছবির আকার ৫ মেগাবাইটের কম হতে হবে।' }],
+      'ছবির আকার ৫ মেগাবাইটের কম হতে হবে।',
+    );
+  }
+
+  const type = sniffProductPhoto(file.buffer);
+  if (type === null) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'Only JPEG, PNG or WebP images are accepted',
+      [{ field: 'image', message: 'Only JPEG, PNG or WebP images are accepted', message_bn: 'শুধু JPEG, PNG বা WebP ছবি নেওয়া হয়।' }],
+      'শুধু JPEG, PNG বা WebP ছবি নেওয়া হয়।',
+    );
+  }
+
+  // A header check alone accepts a truncated file, and a decoded-size check alone
+  // accepts a bomb; both run before anything reaches storage.
+  const unreadable = new AppError(
+    400,
+    'validation_error',
+    'That image could not be read',
+    [{ field: 'image', message: 'That image could not be read', message_bn: 'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।' }],
+    'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।',
+  );
+
+  // Jimp has no WebP plugin, so a WebP's dimensions come from its container
+  // header instead of a decode. Either way the bitmap size is known before the
+  // bytes are stored: a 5 MB WebP can declare a canvas that decodes to
+  // gigabytes, which a payload check alone would let through.
+  const size =
+    type === 'webp'
+      ? readWebpDimensions(file.buffer)
+      : readImageDimensions(file.buffer);
+  if (!size) throw unreadable;
+
+  if (size.width * size.height * size.bytesPerPixel > MAX_PRODUCT_PHOTO_DECODED_BYTES) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'That photo is too large — choose a smaller one',
+      [{ field: 'image', message: 'That photo is too large', message_bn: 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।' }],
+      'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।',
+    );
+  }
+
+  // WebP cannot be decoded here, so its container parse above is the proof that
+  // it holds an image; every other format is decoded to prove it has pixels.
+  if (type !== 'webp') {
+    try {
+      const decoded = await Jimp.fromBuffer(file.buffer);
+      if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');
+    } catch {
+      throw unreadable;
+    }
+  }
+
+  const mime = type === 'png' ? 'image/png' : type === 'webp' ? 'image/webp' : 'image/jpeg';
+  const stored = await uploadPublicImage(file.buffer, mime, vendor.id, {
+    folder: 'products',
+  });
+
+  res.status(201).json({ success: true, image_url: stored.url });
 };
 
 export const addProduct = async (req: AuthRequest, res: Response): Promise<void> => {

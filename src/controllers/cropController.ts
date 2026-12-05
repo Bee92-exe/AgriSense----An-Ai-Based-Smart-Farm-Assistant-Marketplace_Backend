@@ -1,39 +1,26 @@
 import { Response } from 'express';
 import { Prisma } from '../generated/prisma/client';
 import prisma from '../config/db';
+import { env } from '../config/env';
 import { AppError } from '../lib/errors';
 import type { AuthRequest } from '../middleware/authMiddleware';
-import { knownDistricts } from '../services/weatherService';
+import {
+  districtLabels,
+  fetchWeather,
+  type WeatherReportPayload,
+} from '../services/weatherService';
 
 /**
  * Reference data and crop advice.
  *
- * The ranking is a transparent rule table, not a model: it is auditable, it
- * never invents a reason, and `weather_included` is reported honestly as false
- * because the ranking does not read the forecast yet.
+ * The ranking is a transparent rule table, not a model: it is auditable and it
+ * never invents a reason. It now also reads the district's forecast — the same
+ * one the weather screen shows — and `weather_included` is reported honestly:
+ * false only when the forecast genuinely could not be fetched.
  */
 
 const SOIL_TYPES = ['দোআঁশ', 'এঁটেল', 'বালু', 'পলি', 'লবণাক্ত'];
 const SEASONS = ['রবি', 'খরিফ-১', 'খরিফ-২'];
-
-const DISTRICT_LABELS: Record<string, string> = {
-  dhaka: 'ঢাকা',
-  chattogram: 'চট্টগ্রাম',
-  khulna: 'খুলনা',
-  rajshahi: 'রাজশাহী',
-  sylhet: 'সিলেট',
-  barishal: 'বরিশাল',
-  rangpur: 'রংপুর',
-  mymensingh: 'ময়মনসিংহ',
-  bogura: 'বগুড়া',
-  jashore: 'যশোর',
-  cumilla: 'কুমিল্লা',
-  dinajpur: 'দিনাজপুর',
-  faridpur: 'ফরিদপুর',
-  tangail: 'টাঙ্গাইল',
-  noakhali: 'নোয়াখালী',
-  sahabganj: 'সাপাহার',
-};
 
 interface Ranked {
   crop: string;
@@ -79,11 +66,60 @@ export const getSeasons = (_req: AuthRequest, res: Response): void => {
 };
 
 export const getDistricts = (_req: AuthRequest, res: Response): void => {
-  const districts = knownDistricts().map((key) => DISTRICT_LABELS[key] ?? key);
-  res.status(200).json({ success: true, districts });
+  // All 64, labelled from the same table the forecast uses, so every district a
+  // farmer can register with is also one we can rank crops for.
+  res.status(200).json({ success: true, districts: districtLabels() });
 };
 
-export const recommendCrops = async (req: AuthRequest, res: Response): Promise<void> => {
+/**
+ * What the forecast changes in the ranking, and why.
+ *
+ * Three transparent rules over the next three days — no model, no invented
+ * precision. A rule that did not fire contributes nothing and says nothing, so
+ * the reason text only mentions weather the answer actually used.
+ */
+function weatherBias(report: WeatherReportPayload): {
+  scores: Record<string, number>;
+  note: string;
+} {
+  const days = report.forecast.slice(0, 3);
+  const rainMm = days.reduce((sum, day) => sum + day.rain_mm, 0);
+  const maxTemp = days.length
+    ? Math.max(...days.map((day) => day.max_c))
+    : report.current.temp_c;
+  const minTemp = days.length
+    ? Math.min(...days.map((day) => day.min_c))
+    : report.current.temp_c;
+
+  const scores: Record<string, number> = {};
+  const add = (crop: string, delta: number): void => {
+    scores[crop] = (scores[crop] ?? 0) + delta;
+  };
+  const notes: string[] = [];
+
+  if (rainMm >= 20) {
+    add('rice', 0.04);
+    add('potato', -0.06);
+    add('tomato', -0.04);
+    notes.push(`৩ দিনে বৃষ্টি ${Math.round(rainMm)} মিমি`);
+  }
+  if (maxTemp >= 35) {
+    add('tomato', -0.06);
+    add('potato', -0.02);
+    notes.push(`সর্বোচ্চ তাপমাত্রা ${Math.round(maxTemp)}°`);
+  }
+  if (minTemp <= 12) {
+    add('potato', 0.05);
+    add('tomato', -0.02);
+    notes.push(`সর্বনিম্ন তাপমাত্রা ${Math.round(minTemp)}°`);
+  }
+  return { scores, note: notes.join(' · ') };
+}
+
+export const recommendCrops = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<void> => {
   const { district, soil_type: soilType, season } = req.body as Record<string, string | undefined>;
   const chosenSeason = (season ?? '').trim();
   const chosenSoil = (soilType ?? '').trim();
@@ -107,14 +143,43 @@ export const recommendCrops = async (req: AuthRequest, res: Response): Promise<v
     );
   }
 
+  // The district saved at registration is Bangla, which the weather table
+  // already accepts. A district we cannot fetch for is not a failure of the
+  // ranking — the answer simply reports that the forecast was left out.
+  let weather: WeatherReportPayload | null = null;
+  try {
+    weather = await fetchWeather(district.trim(), env.WEATHER_CACHE_MINUTES);
+  } catch {
+    weather = null;
+  }
+  const forecastBias = weather ? weatherBias(weather) : null;
+  const weatherSummary = weather
+    ? [
+        `${weather.current.condition} ${Math.round(weather.current.temp_c)}°`,
+        forecastBias?.note,
+      ]
+        .filter((part) => Boolean(part))
+        .join(' · ')
+    : '';
+
   const table = BY_SEASON[chosenSeason] ?? [];
   const bias = SOIL_BIAS[chosenSoil] ?? {};
 
   const results = table
     .map((entry) => ({
       crop: entry.crop,
-      score: Math.max(0, Math.min(1, entry.base + (bias[entry.crop] ?? 0))),
-      reason_bn: `${entry.reason} ${chosenSoil} মাটি ও ${chosenSeason} মৌসুম বিবেচনায় রাখা হয়েছে।`,
+      score: Math.max(
+        0,
+        Math.min(
+          1,
+          entry.base +
+            (bias[entry.crop] ?? 0) +
+            (forecastBias?.scores[entry.crop] ?? 0),
+        ),
+      ),
+      reason_bn: forecastBias
+        ? `${entry.reason} ${chosenSoil} মাটি, ${chosenSeason} মৌসুম ও ${district} জেলার আবহাওয়া (${weatherSummary}) বিবেচনায় রাখা হয়েছে।`
+        : `${entry.reason} ${chosenSoil} মাটি ও ${chosenSeason} মৌসুম বিবেচনায় রাখা হয়েছে।`,
     }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 3)
@@ -145,8 +210,10 @@ export const recommendCrops = async (req: AuthRequest, res: Response): Promise<v
             district: district.trim(),
             soilType: chosenSoil,
             season: chosenSeason,
-            // Honest: this rule table does not read the forecast yet.
-            weatherIncluded: false,
+            // The same value the response reports: the forecast now shapes the
+            // ranking, so a saved answer that omitted it would be a different
+            // answer from the one the farmer saw.
+            weatherIncluded: weather !== null,
             results: results as unknown as Prisma.InputJsonValue,
           },
         });
@@ -162,8 +229,7 @@ export const recommendCrops = async (req: AuthRequest, res: Response): Promise<v
     success: true,
     advice: {
       id: adviceId,
-      // Honest: the rule table does not read the forecast yet.
-      weather_included: false,
+      weather_included: weather !== null,
       results,
       district,
       soil_type: chosenSoil,

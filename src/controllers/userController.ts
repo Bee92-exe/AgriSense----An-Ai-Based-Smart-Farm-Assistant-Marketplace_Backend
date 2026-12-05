@@ -3,7 +3,7 @@ import { Jimp } from 'jimp';
 import prisma from '../config/db';
 import { parseVoiceGender } from '../lib/voice';
 import { AppError } from '../lib/errors';
-import { isCompleteWebp, readImageDimensions } from '../lib/imageFormat';
+import { readImageDimensions, readWebpDimensions } from '../lib/imageFormat';
 import { publicUserSelect, toPublicUser } from '../lib/serializers';
 import { deleteAvatarImage, uploadAvatarImage } from '../services/storageService';
 import { AuthRequest } from '../middleware/authMiddleware';
@@ -188,25 +188,28 @@ export const updateAvatar = async (req: AuthRequest, res: Response): Promise<voi
       { field: 'image', message: 'That image could not be read' },
     ], 'ছবিটি পড়া যাচ্ছে না। অন্য ছবি বেছে নিন।');
 
-    if (type === 'webp') {
-      // Jimp has no WebP plugin, so decoding is not an option; the RIFF header
-      // states the file's own length, which catches a truncated upload.
-      if (!isCompleteWebp(file.buffer)) throw unreadable;
-    } else {
-      // The size limit bounds the file, not the bitmap: a 5 MB PNG can declare
-      // 30000x30000 and expand to gigabytes. Check the header before handing
-      // the bytes to a decoder.
-      const size = readImageDimensions(file.buffer);
-      if (!size) throw unreadable;
-      const decodedBytes = size.width * size.height * size.bytesPerPixel;
-      if (decodedBytes > MAX_AVATAR_DECODED_BYTES) {
-        // Its own message: "could not be read" is wrong for a photo that is
-        // perfectly readable and merely too large to decode.
-        throw new AppError(400, 'validation_error', 'That photo is too large — choose a smaller one', [
-          { field: 'image', message: 'That photo is too large' },
-        ], 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।');
-      }
+    // The size limit bounds the file, not the bitmap: a 5 MB PNG can declare
+    // 30000x30000 and expand to gigabytes. WebP has no Jimp plugin, so its
+    // dimensions come from the container header. Either way the bitmap size is
+    // known before the bytes reach a decoder or storage.
+    const size =
+      type === 'webp'
+        ? readWebpDimensions(file.buffer)
+        : readImageDimensions(file.buffer);
+    if (!size) throw unreadable;
 
+    const decodedBytes = size.width * size.height * size.bytesPerPixel;
+    if (decodedBytes > MAX_AVATAR_DECODED_BYTES) {
+      // Its own message: "could not be read" is wrong for a photo that is
+      // perfectly readable and merely too large to decode.
+      throw new AppError(400, 'validation_error', 'That photo is too large — choose a smaller one', [
+        { field: 'image', message: 'That photo is too large' },
+      ], 'ছবিটি খুব বড়। ছোট একটি ছবি বেছে নিন।');
+    }
+
+    // WebP cannot be decoded here, so the container parse above is the proof it
+    // holds an image; every other format is decoded to prove it has pixels.
+    if (type !== 'webp') {
       try {
         const decoded = await Jimp.fromBuffer(file.buffer);
         if (!decoded.bitmap?.width || !decoded.bitmap?.height) throw new Error('no pixels');

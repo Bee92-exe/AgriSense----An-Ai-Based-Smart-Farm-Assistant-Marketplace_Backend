@@ -12,8 +12,12 @@ import {
   roundRate,
   sessionAt,
 } from '../lib/auction';
-import { avatarPublicUrl, uploadPublicImage } from '../services/storageService';
+import { avatarPublicUrl, deleteAvatarImage, uploadPublicImage } from '../services/storageService';
 import { ensureBiddable } from '../services/produceAuction';
+
+/// One page of lots. The feed used to stop at this number with no indication
+/// that more existed.
+const LOTS_PER_PAGE = 100;
 
 /**
  * The produce market: farmers sell their harvest, vendors bid for it.
@@ -77,6 +81,12 @@ function findLot(id: string) {
 
 function lotWire(lot: NonNullable<LotRow>, viewer: { farmerId: string | null; vendorId: string | null }) {
   const liveBid = lot.currentBidPerMaund ?? null;
+  // Contact details belong to the two people in the sale, not to everyone
+  // scrolling the feed. A settled lot used to publish both numbers to any
+  // signed-in vendor.
+  const isSeller = viewer.farmerId != null && viewer.farmerId === lot.farmerId;
+  const isBuyer = viewer.vendorId != null && lot.sale?.vendorId === viewer.vendorId;
+  const shareContact = lot.sale != null && (isSeller || isBuyer);
   return {
     id: lot.id,
     crop: lot.crop,
@@ -99,8 +109,8 @@ function lotWire(lot: NonNullable<LotRow>, viewer: { farmerId: string | null; ve
     sold_price_per_maund: lot.soldPricePerMaund == null ? null : roundRate(lot.soldPricePerMaund),
     sold_at: lot.soldAt ? lot.soldAt.toISOString() : null,
     buyer_name: lot.sale?.vendor.user.name ?? null,
-    farmer_phone: lot.sale ? lot.farmer.user.mobileNumber : null,
-    buyer_phone: lot.sale ? lot.sale.vendor.user.mobileNumber : null,
+    farmer_phone: shareContact ? lot.farmer.user.mobileNumber : null,
+    buyer_phone: shareContact ? lot.sale!.vendor.user.mobileNumber : null,
   };
 }
 
@@ -121,7 +131,10 @@ export async function getAuction(req: AuthRequest, res: Response): Promise<void>
 
   // Least time left first: the lot about to expire is the one a buyer should
   // decide on first. Newest breaks a tie, so a just-listed lot is not buried.
-  const lots = await prisma.cropLot.findMany({
+  // One extra row tells us whether another page exists, so the client is not
+  // left believing a hundred lots is the whole market.
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const rows = await prisma.cropLot.findMany({
     where: { status: 'ACTIVE', expiresAt: { gt: now } },
     orderBy: [{ expiresAt: 'asc' }, { createdAt: 'desc' }],
     include: {
@@ -129,13 +142,18 @@ export async function getAuction(req: AuthRequest, res: Response): Promise<void>
       _count: { select: { bids: true } },
       sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
     },
-    take: 100,
+    skip: (page - 1) * LOTS_PER_PAGE,
+    take: LOTS_PER_PAGE + 1,
   });
+  const hasMore = rows.length > LOTS_PER_PAGE;
+  const lots = hasMore ? rows.slice(0, LOTS_PER_PAGE) : rows;
 
   res.json({
     success: true,
     server_time: now.toISOString(),
     auction: auctionWindowForWire(window),
+    page,
+    has_more: hasMore,
     lots: lots.map((lot) => lotWire(lot, viewer)),
   });
 }
@@ -147,7 +165,8 @@ export async function getMyLots(req: AuthRequest, res: Response): Promise<void> 
     throw new AppError(403, 'forbidden', 'Only farmers can list crops');
   }
 
-  const lots = await prisma.cropLot.findMany({
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const rows = await prisma.cropLot.findMany({
     where: { farmerId: viewer.farmerId },
     orderBy: [{ createdAt: 'desc' }],
     include: {
@@ -155,12 +174,17 @@ export async function getMyLots(req: AuthRequest, res: Response): Promise<void> 
       _count: { select: { bids: true } },
       sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
     },
-    take: 100,
+    skip: (page - 1) * LOTS_PER_PAGE,
+    take: LOTS_PER_PAGE + 1,
   });
+  const hasMore = rows.length > LOTS_PER_PAGE;
+  const lots = hasMore ? rows.slice(0, LOTS_PER_PAGE) : rows;
 
   res.json({
     success: true,
     auction: auctionWindowForWire(windowAt(new Date())),
+    page,
+    has_more: hasMore,
     lots: lots.map((lot) => lotWire(lot, viewer)),
   });
 }
@@ -281,15 +305,32 @@ export async function updateLot(req: AuthRequest, res: Response): Promise<void> 
     data.district = district;
   }
 
-  const lot = await prisma.cropLot.update({
-    where: { id: existing.id },
+  // Conditional, not read-then-write: a bid can land between the check above and
+  // this update, and changing the asking price under an accepted bid would leave
+  // the vendor holding a price the farmer never agreed to.
+  const changed = await prisma.cropLot.updateMany({
+    where: { id: existing.id, status: 'ACTIVE', currentBidderId: null },
     data,
+  });
+  if (changed.count === 0) {
+    throw new AppError(
+      409,
+      'lot_has_bids',
+      'A lot with bids cannot be edited',
+      undefined,
+      'কেউ দাম দেওয়ার পরে ফসলের তথ্য বদলানো যায় না।',
+    );
+  }
+
+  const lot = await prisma.cropLot.findUnique({
+    where: { id: existing.id },
     include: {
       farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
       _count: { select: { bids: true } },
       sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
     },
   });
+  if (!lot) throw new AppError(404, 'not_found', 'Lot not found', undefined, 'ফসলটি পাওয়া যায়নি।');
 
   res.json({ success: true, lot: lotWire(lot, { farmerId: farmer.id, vendorId: null }) });
 }
@@ -314,7 +355,22 @@ export async function withdrawLot(req: AuthRequest, res: Response): Promise<void
     );
   }
 
-  await prisma.cropLot.update({ where: { id: existing.id }, data: { status: 'WITHDRAWN' } });
+  // Conditional for the same reason as `updateLot`: a bid arriving between the
+  // check and this write must not be withdrawn out from under the bidder.
+  const withdrawn = await prisma.cropLot.updateMany({
+    where: { id: existing.id, status: 'ACTIVE', currentBidderId: null },
+    data: { status: 'WITHDRAWN' },
+  });
+  if (withdrawn.count === 0) {
+    throw new AppError(
+      409,
+      'lot_has_bids',
+      'A lot with a live bid cannot be withdrawn',
+      undefined,
+      'কেউ দাম দেওয়ার পরে ফসল নিলাম থেকে ফেরানো যায় না।',
+    );
+  }
+
   res.json({ success: true, messageBn: 'ফসলটি নিলাম থেকে সরানো হয়েছে।' });
 }
 
@@ -338,7 +394,11 @@ export async function uploadLotImage(req: AuthRequest, res: Response): Promise<v
   }
 
   const uploaded = await uploadPublicImage(file.buffer, file.mimetype, `lot${lot.id}`, { folder: 'produce' });
+  const replaced = lot.imageUrl;
   await prisma.cropLot.update({ where: { id: lot.id }, data: { imageUrl: uploaded.storedRef } });
+  // Only after the new reference is committed, and the helper takes any stored
+  // reference — without this every re-upload left the old object in the bucket.
+  await deleteAvatarImage(replaced);
 
   res.json({
     success: true,
@@ -415,26 +475,41 @@ export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
     );
   }
 
-  const closesAt = closeAfterBid(now);
+  // Never past the lot's own expiry: a bid placed twenty seconds before the
+  // listing ends does not buy a fresh minute, and the countdown must say so.
+  const closesAt = new Date(Math.min(closeAfterBid(now).getTime(), lot.expiresAt.getTime()));
+  const closingInSeconds = Math.max(0, Math.ceil((closesAt.getTime() - now.getTime()) / 1000));
   // Conditional on the price this bidder saw: a second vendor bidding at the
   // same instant matches zero rows and is told to look at the new price.
-  const claimed = await prisma.cropLot.updateMany({
-    where: {
-      id: lot.id,
-      status: 'ACTIVE',
-      expiresAt: { gt: now },
-      ...(lot.currentBidPerMaund == null
-        ? { currentBidPerMaund: null }
-        : { currentBidPerMaund: lot.currentBidPerMaund }),
-    },
-    data: {
-      currentBidPerMaund: bid,
-      currentBidderId: vendor.id,
-      bidClosesAt: closesAt,
-    },
+  // One transaction. Writing the lot first and the bid second meant a failed
+  // insert left the lot pointing at a bidder with no bid record, and settlement
+  // would then sell the harvest to someone who had not actually bid.
+  const claimed = await prisma.$transaction(async (tx) => {
+    const updated = await tx.cropLot.updateMany({
+      where: {
+        id: lot.id,
+        status: 'ACTIVE',
+        expiresAt: { gt: now },
+        ...(lot.currentBidPerMaund == null
+          ? { currentBidPerMaund: null }
+          : { currentBidPerMaund: lot.currentBidPerMaund }),
+      },
+      data: {
+        currentBidPerMaund: bid,
+        currentBidderId: vendor.id,
+        bidClosesAt: closesAt,
+      },
+    });
+
+    if (updated.count === 0) return false;
+
+    await tx.cropBid.create({
+      data: { lotId: lot.id, vendorId: vendor.id, amountPerMaund: bid },
+    });
+    return true;
   });
 
-  if (claimed.count === 0) {
+  if (!claimed) {
     throw new AppError(
       409,
       'bid_outbid',
@@ -444,16 +519,12 @@ export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
     );
   }
 
-  await prisma.cropBid.create({
-    data: { lotId: lot.id, vendorId: vendor.id, amountPerMaund: bid },
-  });
-
   res.status(201).json({
     success: true,
     messageBn: 'আপনার দাম এখন সবার উপরে।',
     current_bid_per_maund: bid,
     bid_closes_at: closesAt.toISOString(),
-    closing_in_seconds: 60,
+    closing_in_seconds: closingInSeconds,
     winning: true,
   });
 }
