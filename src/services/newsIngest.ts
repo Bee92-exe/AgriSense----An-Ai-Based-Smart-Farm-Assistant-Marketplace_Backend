@@ -53,9 +53,20 @@ interface Candidate {
 async function storeCandidate(candidate: Candidate, publish: boolean): Promise<boolean> {
   const existing = await prisma.newsItem.findUnique({
     where: { externalId: candidate.externalId },
-    select: { id: true },
+    select: { id: true, imageUrls: true },
   });
-  if (existing) return false;
+  if (existing) {
+    // Backfill only. Every story ingested before the feeds' pictures were
+    // parsed has an empty image list, and "already have it" would otherwise keep
+    // those cards text-only forever, no matter how often the feed is fetched.
+    if (existing.imageUrls.length === 0 && candidate.imageUrl) {
+      await prisma.newsItem.update({
+        where: { id: existing.id },
+        data: { imageUrls: [candidate.imageUrl] },
+      });
+    }
+    return false;
+  }
 
   try {
     await prisma.newsItem.create({

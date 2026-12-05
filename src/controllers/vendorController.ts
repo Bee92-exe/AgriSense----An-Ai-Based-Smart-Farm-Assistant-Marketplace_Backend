@@ -3,6 +3,11 @@ import prisma from '../config/db';
 import { env } from '../config/env';
 import { AppError } from '../lib/errors';
 import { canonicalProductCategory } from '../lib/productCategory';
+import {
+  createCallRequest,
+  pickChannel,
+  toWireCallRequest,
+} from '../services/callRequests';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { toWireOrder } from './orderController';
 import { toWireProduct } from './productController';
@@ -700,4 +705,43 @@ export const recordVendorVisit = async (req: AuthRequest, res: Response): Promis
 
   await prisma.vendorVisit.create({ data: { vendorId, userId } });
   res.status(201).json({ success: true });
+};
+
+/**
+ * POST /vendor/customers/:customerId/call — the customer sheet's Call/Message.
+ *
+ * The target is the account id the customer row already carries, and it is only
+ * accepted when that account really is this shop's customer: a customer row is
+ * derived from orders and notes, never from an id the client invents.
+ */
+export const requestCustomerCall = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<void> => {
+  const vendor = await vendorFor(requireUser(req));
+  const customerId = String(req.params.customerId);
+  if (!UUID_PATTERN.test(customerId)) {
+    throw new AppError(404, 'not_found', 'Customer not found');
+  }
+
+  const [orders, notes] = await Promise.all([
+    prisma.order.count({ where: { vendorId: vendor.id, userId: customerId } }),
+    prisma.vendorCustomerNote.count({ where: { vendorId: vendor.id, customerId } }),
+  ]);
+  if (orders === 0 && notes === 0) {
+    throw new AppError(404, 'not_found', 'Customer not found');
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const request = await createCallRequest({
+    requesterId: requireUser(req),
+    targetId: customerId,
+    context: 'customer',
+    channel: pickChannel(body.channel),
+  });
+
+  res.status(201).json({
+    success: true,
+    request: toWireCallRequest(request),
+  });
 };

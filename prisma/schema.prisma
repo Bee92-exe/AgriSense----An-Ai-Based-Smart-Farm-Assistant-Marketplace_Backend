@@ -130,6 +130,10 @@ model User {
   consultations   ConsultationBooking[] @relation("FarmerBookings")
   vendorNotes     VendorCustomerNote[]  @relation("VendorCustomerNotes")
 
+  /// Call requests this account made, and the ones waiting for a reply.
+  callRequestsMade     CallRequest[] @relation("CallRequester")
+  callRequestsReceived CallRequest[] @relation("CallTarget")
+
   @@index([role])
   @@index([status])
 }
@@ -897,4 +901,32 @@ model CropRecommendation {
   createdAt       DateTime @default(now())
 
   @@index([farmerId, createdAt])
+}
+
+/// A "please call me" request between two accounts.
+///
+/// The app has no audio transport, so a call button cannot place a call. Rather
+/// than a button that lies, it records the request: the counterparty sees it in
+/// their own list and closes it once handled.
+model CallRequest {
+  id          String @id @default(uuid()) @db.Uuid
+  requesterId String @db.Uuid
+  requester   User   @relation("CallRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  targetId    String @db.Uuid
+  target      User   @relation("CallTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  /// What prompted it: `booking` (a consultation) or `customer` (vendor CRM).
+  context   String  @db.VarChar(20)
+  contextId String? @db.Uuid
+  /// `call` or `message` — the same queue carries both intents.
+  channel   String  @default("call") @db.VarChar(10)
+  note      String? @db.Text
+
+  /// REQUESTED | DONE | CANCELLED
+  status    String    @default("REQUESTED") @db.VarChar(20)
+  createdAt DateTime  @default(now())
+  doneAt    DateTime?
+
+  @@index([targetId, status])
+  @@index([requesterId, status])
 }

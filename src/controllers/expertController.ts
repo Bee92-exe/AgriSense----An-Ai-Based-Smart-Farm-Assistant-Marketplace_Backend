@@ -3,6 +3,11 @@ import prisma from '../config/db';
 import { AppError } from '../lib/errors';
 import type { AuthRequest } from '../middleware/authMiddleware';
 import { getEmbedding } from '../services/rag/gemini';
+import {
+  createCallRequest,
+  pickChannel,
+  toWireCallRequest,
+} from '../services/callRequests';
 import { resolveCropScanImage } from '../services/storageService';
 
 /**
@@ -305,6 +310,9 @@ function toWireQuestion(question: NonNullable<QuestionRecord> & {
 }) {
   return {
     id: question.id,
+    // The asker's account id, so a "connect now" tap can address the person it
+    // is meant for instead of only naming them.
+    farmer_id: question.farmerId,
     farmer_name: question.farmer?.name ?? '',
     farmer_district: question.farmer?.location ?? '',
     crop: question.crop,
@@ -1353,4 +1361,42 @@ export const getMyQuestions = async (req: AuthRequest, res: Response): Promise<v
   });
 
   res.status(200).json({ success: true, questions: questions.map(toWireQuestion) });
+};
+
+/**
+ * POST /expert/bookings/:id/call — the booking's "Join call" button.
+ *
+ * There is no audio transport, so this records a callback request for the farmer
+ * who booked the consultation. The farmer sees it in their call list; the expert
+ * sees it as pending until either side closes it.
+ */
+export const requestBookingCall = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<void> => {
+  const userId = requireUser(req);
+  const expert = await expertFor(userId);
+  const id = String(req.params.id);
+  if (!UUID_PATTERN.test(id)) throw notFound('Booking', 'বুকিং পাওয়া যায়নি।');
+
+  const booking = await prisma.consultationBooking.findFirst({
+    where: { id, plan: { expertId: expert.id } },
+    select: { id: true, farmerId: true, topic: true },
+  });
+  if (!booking) throw notFound('Booking', 'বুকিং পাওয়া যায়নি।');
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const request = await createCallRequest({
+    requesterId: userId,
+    targetId: booking.farmerId,
+    context: 'booking',
+    contextId: booking.id,
+    channel: pickChannel(body.channel),
+    note: booking.topic,
+  });
+
+  res.status(201).json({
+    success: true,
+    request: toWireCallRequest(request),
+  });
 };

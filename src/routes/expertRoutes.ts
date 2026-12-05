@@ -21,6 +21,7 @@ import {
   publishArticle,
   rateArticle,
   rejectNews,
+  requestBookingCall,
   reviewDiagnosis,
   saveKnowledge,
   saveNewsDraft,
@@ -73,6 +74,8 @@ router.get('/consultations', getConsultations);
 router.post('/plans', createPlan);
 router.put('/plans/:id', togglePlan);
 router.put('/bookings/:id', setBookingStatus);
+// A call button records a request; it cannot place audio. See callRequests.ts.
+router.post('/bookings/:id/call', requestBookingCall);
 
 // Peers
 router.post('/peers/:peerId/connect', togglePeer);
