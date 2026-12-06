@@ -46,7 +46,7 @@ The owner named all of these as critical:
 
 ## 4. Attacker profiles that matter
 
-The owner says anyone on the internet can create an account through public sign-up. Every self-registered account, farmers included, starts `PENDING` (`register` in `authController.ts`) and needs admin approval before `requireActiveAccount` lets it through. The relevant attackers are:
+The owner says anyone on the internet can create an account through public sign-up. Every self-registered account starts `PENDING` (`register` in `authController.ts`) and needs admin approval before `requireActiveAccount` lets it through. One exception, and it is the operator's to make: when `autoApproveFarmers` is on in the console, a farmer account is created `ACTIVE`. That switch defaults to off, is settable only by an admin, and covers farmers alone — a vendor or an expert still waits, because someone has to vouch for a shop or a credential. With it on, the barrier for a farmer is the account itself rather than an approval, which is a decision to record here rather than a gap in the rule. The relevant attackers are:
 1. **Anonymous internet attacker:** credential stuffing and brute force on login, enumeration, abuse of public product endpoints.
 2. **Approved farmer (self-registered, then made ACTIVE by an admin):** IDOR on orders, diagnoses and vendors; order and price manipulation; AI/TTS quota abuse.
 3. **Self-registered farmer, vendor or expert still PENDING:** tries to act before approval.
