@@ -9,6 +9,8 @@ import {
 } from '../controllers/cropController';
 import { authenticateToken, requireActiveAccount } from '../middleware/authMiddleware';
 import { cropAdviceLimiter } from '../middleware/rateLimit';
+import { validateBody } from '../middleware/validate';
+import { recommendCropsSchema } from '../validation/crop';
 
 /** `/api/meta` — display strings only, no personalisation. */
 export const metaRouter: Router = Router();
@@ -29,6 +31,7 @@ cropRouter.post(
   cropAdviceLimiter,
   authenticateToken,
   requireActiveAccount,
+  validateBody(recommendCropsSchema),
   recommendCrops,
 );
 cropRouter.get(
