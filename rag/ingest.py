@@ -204,8 +204,12 @@ async def run_ingest(
     assert service._rag is not None
 
     manifest_path = cfg.working_dir / "ingest_manifest.json"
+
+    # Loaded even under --force. The skip decision ignores it in that mode, but
+    # the IDs it remembers are the only record of what an earlier run indexed,
+    # and a retired batch can only be deleted if we still know its name.
     manifest: dict[str, str] = {}
-    if manifest_path.exists() and not force:
+    if manifest_path.exists():
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -216,23 +220,58 @@ async def run_ingest(
     agri_docs = load_agriculture_documents(cfg.agri_chunks_path)
     lang_docs = load_language_documents(cfg.dialect_lexicon_path, cfg.bangladial_csv_path)
     all_docs = agri_docs + lang_docs
+    current_ids = {doc["doc_id"] for doc in all_docs}
 
     indexed = 0
     skipped = 0
     failed = 0
+    retired = 0
+
+    def _write_manifest() -> None:
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    # Documents are batched (four regions or crops per document), so adding a
+    # crop can *shrink* the batch count. The surplus ID is not in `all_docs`
+    # any more, which means the loop below never reaches it: it would stay in
+    # the index, answering queries with advice no dataset still contains.
+    for doc_id in sorted(set(manifest) - current_ids):
+        try:
+            await _replace_indexed_document(service, doc_id)
+            manifest.pop(doc_id, None)
+            retired += 1
+            logger.info("Removed retired document %s", doc_id)
+        except Exception as exc:
+            failed += 1
+            logger.error("Failed to remove retired document %s: %s", doc_id, exc)
+
+    # Which documents need (re)indexing, decided before anything is destroyed.
+    skip_ids = set() if force else {
+        doc["doc_id"]
+        for doc in all_docs
+        if manifest.get(doc["doc_id"]) == _sha256(doc["text"])
+    }
+    pending_ids = [doc["doc_id"] for doc in all_docs if doc["doc_id"] not in skip_ids]
+    skipped = len(all_docs) - len(pending_ids)
+
+    # Forget these before deleting their index entries, and persist that now.
+    # The delete is destructive and the insert after it can fail; if the
+    # manifest still claimed the old text was indexed, restoring the previous
+    # dataset would match that hash and skip the document — leaving it indexed
+    # nowhere and searchable never.
+    if pending_ids:
+        for doc_id in pending_ids:
+            manifest.pop(doc_id, None)
+        _write_manifest()
 
     for idx, doc in enumerate(all_docs, start=1):
         doc_id = doc["doc_id"]
-        doc_hash = _sha256(doc["text"])
-        if not force and manifest.get(doc_id) == doc_hash:
-            skipped += 1
+        if doc_id in skip_ids:
             continue
 
         try:
-            # Runs both normally (changed hash) and under --force: in either
-            # case the ID already exists in the index. Only the manifest is
-            # written after the replacement succeeds, so a failure here cannot
-            # make the next run skip a document with stale content.
             await _replace_indexed_document(service, doc_id)
             await service._rag.insert_content_list(
                 content_list=[{"type": "text", "text": doc["text"], "page_idx": 0}],
@@ -240,7 +279,8 @@ async def run_ingest(
                 doc_id=doc_id,
                 display_stats=False,
             )
-            manifest[doc_id] = doc_hash
+            # Recorded only now, because only now is it true.
+            manifest[doc_id] = _sha256(doc["text"])
             indexed += 1
             if indexed % 10 == 0 or idx == len(all_docs):
                 logger.info(
@@ -255,10 +295,7 @@ async def run_ingest(
             failed += 1
             logger.error("Failed to ingest %s: %s", doc_id, exc)
 
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_manifest()
 
     status = service.get_status()
     return {
@@ -268,6 +305,7 @@ async def run_ingest(
         "indexed": indexed,
         "skipped": skipped,
         "failed": failed,
+        "retired": retired,
         "storage_status": status,
     }
 

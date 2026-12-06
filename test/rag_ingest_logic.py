@@ -169,13 +169,134 @@ def test_changed_document_is_deleted_before_reinsertion() -> None:
 
             # A failed replacement must not advance the manifest: the next run
             # has to try again instead of skipping the stale document.
+            # A failed replacement must not leave the manifest claiming the
+            # document is indexed. The entry is dropped before the destructive
+            # delete and only restored after a successful insert, so a run that
+            # dies in between retries instead of skipping.
+            #
+            # Compare against the *manifest* hash, not `_sha256` of the raw
+            # advice: run_ingest hashes the formatted document, so the old
+            # assertion held even when the wrong value was recorded.
+            good_hash = manifest["agri_batch_rice"]
             events.clear()
             cfg = _settings(root, "advice that fails to index")
             fail_insert = True
             failed = await ingest.run_ingest(settings=cfg)
             assert failed["failed"] == 1
             manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
-            assert manifest["agri_batch_rice"] != ingest._sha256("advice that fails to index")
+            assert "agri_batch_rice" not in manifest, (
+                "a failed replacement must not leave a hash claiming the document is indexed"
+            )
+            assert manifest.get("agri_batch_rice") != good_hash
+
+            # And the next run must actually try again rather than skip it.
+            fail_insert = False
+            events.clear()
+            recovered = await ingest.run_ingest(settings=cfg)
+            assert recovered["indexed"] == 1
+            assert events == [("delete", "agri_batch_rice"), ("insert", "agri_batch_rice")]
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            ingest.RagService = original_service
+
+
+def test_retired_batch_is_removed_when_grouping_shrinks() -> None:
+    """A batch ID that the current dataset no longer produces must be dropped.
+
+    Crops group two at a time and the document ID is built from the crop names,
+    so changing the crop list renames the batches. The loop only visits current
+    documents; without an explicit reconciliation the old IDs stay indexed and
+    keep answering queries with advice nothing in the dataset still says.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        events: list[tuple[str, str]] = []
+
+        class FakeLightRAG:
+            async def adelete_by_doc_id(self, doc_id: str) -> types.SimpleNamespace:
+                events.append(("delete", doc_id))
+                return types.SimpleNamespace(status="success", message="")
+
+        class FakeRAG:
+            lightrag = FakeLightRAG()
+
+            async def insert_content_list(self, **kwargs: object) -> None:
+                events.append(("insert", str(kwargs["doc_id"])))
+
+        class FakeService:
+            _rag = FakeRAG()
+
+            async def initialize(self, require_llm: bool = True) -> None:
+                pass
+
+            def get_status(self) -> dict[str, str]:
+                return {}
+
+        original_service = ingest.RagService
+        ingest.RagService = lambda settings: FakeService()
+
+        def write_chunks(crops: list[tuple[str, str]]) -> types.SimpleNamespace:
+            (root / "chunks.jsonl").write_text(
+                "\n".join(
+                    json.dumps(
+                        {
+                            "chunk_id": f"CH-{index}",
+                            "crop_en": crop_en,
+                            "crop_bn": crop_bn,
+                            "text": f"Advice for {crop_en}.",
+                            "metadata": {"sources": [f"source-{index}"]},
+                        },
+                        ensure_ascii=False,
+                    )
+                    for index, (crop_en, crop_bn) in enumerate(crops)
+                ),
+                encoding="utf-8",
+            )
+            (root / "lexicon.json").write_text('{"regions": {}}', encoding="utf-8")
+            (root / "dialect.csv").write_text("Language,Sentence\n", encoding="utf-8")
+            return types.SimpleNamespace(
+                working_dir=root,
+                agri_chunks_path=root / "chunks.jsonl",
+                dialect_lexicon_path=root / "lexicon.json",
+                bangladial_csv_path=root / "dialect.csv",
+            )
+
+        async def scenario() -> None:
+            cfg = write_chunks(
+                [
+                    ("Rice", "ধান"),
+                    ("Wheat", "গম"),
+                    ("Potato", "আলু"),
+                    ("Tomato", "টমেটো"),
+                    ("Maize", "ভুট্টা"),
+                    ("Jute", "পাট"),
+                ]
+            )
+            first = await ingest.run_ingest(settings=cfg)
+            assert first["agriculture_docs"] == 3, first
+            manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
+            assert set(manifest) == {
+                "agri_batch_rice_wheat",
+                "agri_batch_potato_tomato",
+                "agri_batch_maize_jute",
+            }, manifest
+
+            events.clear()
+            cfg = write_chunks([("Rice", "ধান"), ("Wheat", "গম"), ("Potato", "আলু")])
+            second = await ingest.run_ingest(settings=cfg)
+            assert second["agriculture_docs"] == 2, second
+            assert second["retired"] == 2, second
+            # The two batches the dataset no longer produces are deleted from the
+            # index, not merely forgotten in the manifest.
+            assert ("delete", "agri_batch_potato_tomato") in events, events
+            assert ("delete", "agri_batch_maize_jute") in events, events
+            # The surviving batch is untouched because its text did not change.
+            assert ("delete", "agri_batch_rice_wheat") not in events, events
+
+            manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
+            assert set(manifest) == {"agri_batch_rice_wheat", "agri_batch_potato"}, manifest
 
         try:
             asyncio.run(scenario())
@@ -187,4 +308,5 @@ if __name__ == "__main__":
     test_fingerprint_keeps_attribution()
     test_same_text_for_two_crops_keeps_both()
     test_changed_document_is_deleted_before_reinsertion()
-    print("rag ingest logic: 3 checks passed")
+    test_retired_batch_is_removed_when_grouping_shrinks()
+    print("rag ingest logic: 4 checks passed")
