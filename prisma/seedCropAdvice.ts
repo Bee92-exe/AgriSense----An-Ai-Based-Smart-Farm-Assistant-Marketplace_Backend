@@ -5,7 +5,6 @@ import { getEmbedding } from '../src/services/ragService';
 import {
   expandCropAdviceChunks,
   loadCropAdviceDataset,
-  type CropAdviceChunkText,
 } from '../src/services/rag/cropAdviceCorpus';
 
 /**
@@ -110,9 +109,6 @@ async function main(): Promise<void> {
       `(${embedded} embedded, ${skipped} unchanged, ${removed} removed)`,
   );
 }
-
-/** Not used at runtime; kept beside the seeder for the type import above. */
-export type { CropAdviceChunkText };
 
 main()
   .catch((error: unknown) => {

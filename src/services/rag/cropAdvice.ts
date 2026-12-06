@@ -1,7 +1,6 @@
 import prisma from '../../config/db';
 import { AppError } from '../../lib/errors';
 import { generateContent, getEmbedding, stripJsonFence } from './gemini';
-import type { AdviceSeason, AdviceSoil } from './cropAdviceCorpus';
 
 /**
  * Crop recommendation: retrieve, then generate.
@@ -368,5 +367,3 @@ export async function adviceHistory(farmerId: string): Promise<AdviceTurn[]> {
     };
   });
 }
-
-export type { AdviceSoil, AdviceSeason };
