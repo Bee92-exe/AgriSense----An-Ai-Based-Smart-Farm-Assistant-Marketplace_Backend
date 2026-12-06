@@ -34,6 +34,14 @@ function isRetryable(error: unknown): boolean {
 /**
  * Creates a 768-dimensional embedding with Gemini Embedding 2. Retries only
  * transient failures; a bad key or bad request fails immediately.
+ *
+ * No `taskType` is sent, deliberately. The parameter exists in the API and
+ * `gemini-embedding-001` honours it, but `gemini-embedding-2` does not: passing
+ * RETRIEVAL_DOCUMENT, RETRIEVAL_QUERY or nothing at all returns bit-identical
+ * vectors (verified across all 768 dimensions). Sending it would look like an
+ * asymmetric-retrieval setup while changing nothing, and any later attempt to
+ * "improve ranking with task types" would silently do nothing. Ranking is
+ * handled in `retrieval.ts` instead.
  */
 export async function getEmbedding(text: string): Promise<number[]> {
   const key = requireGeminiKey();

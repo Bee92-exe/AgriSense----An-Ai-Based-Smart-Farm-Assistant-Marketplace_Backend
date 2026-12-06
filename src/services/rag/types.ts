@@ -41,7 +41,7 @@ export interface KnowledgeEntity {
 export interface Corpus {
   entities: KnowledgeEntity[]; // Collection of all crop disease records.
   byDiseaseId: Map<string, KnowledgeEntity>; // Maps disease IDs to their knowledge records.
-  byCrop: Map<string, KnowledgeEntity[]>; // Groups disease records by crop.
+  byCrop: Map<string, KnowledgeEntity[]>; // Disease records by canonical crop name, e.g. "Tomato".
   supportedCrops: string[]; // List of crops supported by the system.
 }
 

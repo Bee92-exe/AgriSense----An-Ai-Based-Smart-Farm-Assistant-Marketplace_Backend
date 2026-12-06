@@ -1,5 +1,7 @@
 import {
   corpusPromptCatalog,
+  findCropMentionedIn,
+  findDiseaseMentionedIn,
   loadCorpus,
   resolveCrop,
   resolveDiseaseId,
@@ -188,6 +190,17 @@ function extractRegulatoryWarnings(entity: KnowledgeEntity | undefined): string[
 
 export interface VoiceAssistantResult {
   reply: string;
+  /**
+   * Which retrieval system produced this answer.
+   *
+   * Two of them can answer an agronomy question — this one, from the protocol
+   * corpus, and the conversation service, from a graph over the same corpus
+   * plus dialect data. The caller needs to tell them apart before it presents a
+   * pesticide dose: only this one is guaranteed to have taken it from a
+   * protocol chunk. The endpoint is not enough, because routing between them
+   * will move behind a single entry point.
+   */
+  system: 'disease_kb';
   intent?: 'NAVIGATE_MARKET' | 'NAVIGATE_WEATHER' | 'NAVIGATE_SCAN' | 'AGRI_ADVICE';
   found?: boolean;
   sources?: VoiceAssistantSource[];
@@ -352,19 +365,51 @@ Return ONLY raw JSON, no markdown:
   const diseaseEn = entity?.disease_en || verdict.disease_id || diseaseId;
 
   // Step 2: retrieve the one official protocol for this exact disease id.
+  //
+  // The disease id is the grounding guarantee: only chunks for that id can come
+  // back, so there is nothing for a similarity threshold to decide. Gating on
+  // one meant a real protocol could be filtered out because its wording did not
+  // embed close to the query, and the farmer was told no protocol existed.
   let matches: KnowledgeMatch[] = [];
+  let retrievalFailed = false;
   try {
     matches = await searchKnowledge(
       `${cropEn} ${diseaseEn} ${diseaseBn} ${verdict.symptoms_bn}`,
-      { crop: cropEn, diseaseId, threshold: 0.2, limit: 2 }
+      // The corpus entity owns the crop, not the vision model: a model that
+      // names the right disease under the wrong crop would otherwise filter
+      // its own protocol away.
+      { crop: entity?.crop_en ?? cropEn, diseaseId, threshold: 0, limit: 2 }
     );
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'unknown error';
     console.warn('[RAG] Vector retrieval failed:', message);
+    retrievalFailed = true;
   }
 
   const bestMatch = matches.length > 0 ? matches[0] : null;
   if (!bestMatch) {
+    // A failed lookup is not the same answer as a missing protocol. Reporting
+    // NO_PROTOCOL here told the farmer we have nothing for their disease when
+    // the truth was that retrieval was down — the one case that should ask them
+    // to try again rather than to go and find an expert.
+    if (retrievalFailed) {
+      return {
+        status: 'RETRIEVAL_UNAVAILABLE',
+        crop_en: cropEn,
+        crop_bn: cropBn,
+        disease_id: diseaseId,
+        disease_name: diseaseBn,
+        disease_name_en: diseaseEn,
+        is_healthy: false,
+        confidence: Math.min(69, verdict.confidence),
+        severity: verdict.severity,
+        symptoms_bn: verdict.symptoms_bn,
+        treatment_steps: [],
+        is_grounded_rag: false,
+        rejection_reason: 'retrieval_unavailable',
+        image_quality: verdict.image_quality
+      };
+    }
     return {
       status: 'NO_PROTOCOL',
       crop_en: cropEn,
@@ -496,6 +541,7 @@ export async function answerVoiceQueryWithRAG(query: string): Promise<VoiceAssis
   if (cleanQuery.includes('বাজার') || cleanQuery.includes('হাট') || cleanQuery.includes('পণ্য') || cleanQuery.includes('মার্কেট')) {
     return {
       reply: 'আপনাকে কৃষি হাটে নিয়ে যাওয়া হচ্ছে। এখানে আপনি বীজ, সার ও কৃষি সরঞ্জাম কিনতে পারবেন।',
+      system: 'disease_kb',
       intent: 'NAVIGATE_MARKET'
     };
   }
@@ -503,6 +549,7 @@ export async function answerVoiceQueryWithRAG(query: string): Promise<VoiceAssis
   if (cleanQuery.includes('আবহাওয়া') || cleanQuery.includes('বৃষ্টি') || cleanQuery.includes('তাপমাত্রা')) {
     return {
       reply: 'আপনার এলাকার আবহাওয়া এবং সেচ পরামর্শ দেখতে আবহাওয়া পেজে নিয়ে যাচ্ছি।',
+      system: 'disease_kb',
       intent: 'NAVIGATE_WEATHER'
     };
   }
@@ -510,13 +557,35 @@ export async function answerVoiceQueryWithRAG(query: string): Promise<VoiceAssis
   if (cleanQuery.includes('স্ক্যান') || cleanQuery.includes('ছবি তুলব') || cleanQuery.includes('ক্যামেরা')) {
     return {
       reply: 'পাতার ছবি তোলার জন্য স্ক্যানার ক্যামেরা খোলা হচ্ছে।',
+      system: 'disease_kb',
       intent: 'NAVIGATE_SCAN'
     };
   }
 
-  // 2. Agricultural Knowledge Query via Vector Search
-  const matches = await searchKnowledge(query, { threshold: 0.42, limit: 2 });
-  requireGeminiKey();
+  // 2. Agricultural Knowledge Query
+  //
+  // If the question names a disease from the corpus — "ধানের ব্লাস্ট রোগে কী
+  // ওষুধ দেব" — that name is a stronger signal than any similarity score, and
+  // on this corpus it has to be, because every chunk shares one template: the
+  // blast protocol scored 0.7966 against a blast question while a neighbour
+  // scored 0.8077, a gap of 0.011 that no threshold can separate. So a named
+  // disease is filtered exactly, the way the diagnosis path already filters on
+  // the id the vision model returned.
+  //
+  // A symptom-only question ("পাতায় বাদামি দাগ") names nothing, and there the
+  // vector search is the only thing that can help — that is what it is for.
+  const mention = findDiseaseMentionedIn(query, findCropMentionedIn(query));
+  const matches = mention
+    ? await searchKnowledge(query, {
+        // The matched entity's crop, not the hint that found it: "আমার" reads
+        // as mango, and pairing that hint with rice blast excluded the very
+        // protocol it had just resolved.
+        crop: mention.crop,
+        diseaseId: mention.diseaseId,
+        threshold: 0,
+        limit: 2,
+      })
+    : await searchKnowledge(query, { threshold: 0.42, limit: 2 });
 
   const sources: VoiceAssistantSource[] = matches.map((match) => {
     const sourceList = Array.isArray(match.metadata?.sources)
@@ -533,6 +602,7 @@ export async function answerVoiceQueryWithRAG(query: string): Promise<VoiceAssis
     return {
       reply:
         'এই প্রশ্নের নির্ভরযোগ্য উত্তর আমার কাছে নেই। নিকটস্থ কৃষি কর্মকর্তা বা বিশেষজ্ঞের সাথে পরামর্শ করুন।',
+      system: 'disease_kb',
       intent: 'AGRI_ADVICE',
       found: false,
       sources: [],
@@ -562,6 +632,7 @@ RULES:
 
   return {
     reply: replyText,
+    system: 'disease_kb',
     intent: 'AGRI_ADVICE',
     found: true,
     sources,

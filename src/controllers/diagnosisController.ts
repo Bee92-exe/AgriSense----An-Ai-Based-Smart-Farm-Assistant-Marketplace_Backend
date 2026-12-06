@@ -213,9 +213,14 @@ export const scanLeaf = async (req: AuthRequest, res: Response): Promise<void> =
             ? 'unsupported_disease'
             : ragResult.status === 'NO_PROTOCOL'
               ? 'no_protocol'
-              : !ragResult.is_grounded_rag && !healthy
-                ? 'ungrounded'
-                : 'low_confidence';
+              : // Distinct from 'ungrounded': nothing was generated at all, so
+                // the queue should show a lookup failure rather than a model
+                // answer that could not be grounded.
+                ragResult.status === 'RETRIEVAL_UNAVAILABLE'
+                ? 'retrieval_unavailable'
+                : !ragResult.is_grounded_rag && !healthy
+                  ? 'ungrounded'
+                  : 'low_confidence';
 
     const treatmentJson = JSON.stringify({
       steps: ragResult.treatment_steps,
