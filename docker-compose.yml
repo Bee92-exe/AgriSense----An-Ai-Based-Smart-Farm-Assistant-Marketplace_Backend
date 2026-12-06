@@ -13,12 +13,18 @@
 # and 4 GB is comfortable once real traffic hits the API.
 #
 #   docker compose up -d --build
-#   docker compose exec api npx prisma migrate deploy   # first deploy, and after migrations
 #
-# Note: the runtime image ships without the Prisma CLI (dev dependency), so run
-# migrations from a build-stage container or from CI:
+# Note: the runtime image ships without the Prisma CLI or the seeding scripts,
+# so provision the database from a build-stage container (the seed datasets are
+# copied there too):
 #   docker build --target build -t agrisense-api:build .
+#   # fresh database: migrations, disease corpus and crop-advice vectors
+#   docker run --rm --env-file .env agrisense-api:build npm run db:setup
+#   # later migrations, or after changing the crop corpus
 #   docker run --rm --env-file .env agrisense-api:build npx prisma migrate deploy
+#   docker run --rm --env-file .env agrisense-api:build npm run seed:crop-advice
+# Without the last command the advice endpoint answers 503 until the vectors
+# exist; that is deliberate, so it never falls back to the retired rule table.
 
 services:
   api:

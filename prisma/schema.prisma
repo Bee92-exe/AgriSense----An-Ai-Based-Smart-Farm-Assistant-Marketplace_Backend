@@ -964,3 +964,43 @@ model Notification {
   @@index([userId, readAt])
   @@index([userId, createdAt])
 }
+
+// ------------------------------------------
+// Crop-advice corpus
+// ------------------------------------------
+
+/// One row per (crop, soil, season).
+///
+/// The recommendation pipeline filters on the farmer's exact soil and season —
+/// that is what makes the answer about *their* field — and the embedding ranks
+/// the survivors by how well the crop's own profile matches the district and
+/// the forecast. The canonical name, photo and description live here rather
+/// than in the model's answer, so the card can never show a picture the model
+/// invented.
+model CropAdviceChunk {
+  /// `dbgenerated` for the same reason as [KnowledgeChunk]: the default is
+  /// hand-written SQL, and `uuid()` makes Prisma treat it as drift.
+  id      String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chunkId String @unique @map("chunk_id") @db.VarChar(120)
+
+  cropKey       String @map("crop_key") @db.VarChar(60)
+  nameBn        String @map("name_bn") @db.VarChar(120)
+  nameEn        String @map("name_en") @db.VarChar(120)
+  imageUrl      String @map("image_url") @db.Text
+  descriptionBn String @map("description_bn") @db.Text
+
+  /// The two choices the farmer made, stored as they are written in the form.
+  soil   String @db.VarChar(60)
+  season String @db.VarChar(40)
+
+  /// The retrievable paragraph: crop facts plus the soil note for this pair.
+  content   String  @db.Text
+  metadata  Json?
+  embedding Unsupported("vector(768)")?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([soil, season])
+  @@index([cropKey])
+  @@map("crop_advice_chunks")
+}

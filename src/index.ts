@@ -1,6 +1,7 @@
 import { env } from './config/env';
 import app from './app';
 import prisma from './config/db';
+import { reportCorpusHealth } from './lib/startupChecks';
 import { startNewsScheduler } from './services/newsScheduler';
 import { startAuctionScheduler } from './services/produceAuction';
 
@@ -9,6 +10,10 @@ const server = app.listen(env.PORT, () => {
   // Krishi Barta refreshes itself once a day; a manual POST /api/news/ingest
   // still runs the same path on demand.
   startNewsScheduler();
+  // Not awaited: a missing corpus must not delay or block the listener. It is
+  // logged so the person who deployed a fresh environment finds out at boot
+  // rather than from a farmer opening the crop-advice screen.
+  void reportCorpusHealth();
 });
 
 // Auctions are sold a minute after the last bid, not on a request, so something

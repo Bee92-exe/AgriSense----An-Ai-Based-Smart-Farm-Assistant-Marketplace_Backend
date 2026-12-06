@@ -33,6 +33,29 @@ Put both in the `.env` file that `src/config/env.ts` loads. CI runs the same sui
 
 Both commands must pass. If a test fails for a reason you believe is unrelated, say so in the PR body instead of skipping it.
 
+## Setting up a database
+
+A fresh database needs three things, and only the first one is a migration:
+
+```bash
+npm run db:setup
+```
+
+That runs `prisma migrate deploy`, then both RAG seeders. The seeders are not
+migrations because they need `GEMINI_API_KEY` and one embedding call per row —
+48 for the disease knowledge base, 81 for the crop-advice corpus.
+
+Both are idempotent, but only `seed:crop-advice` reuses embeddings: a chunk
+whose embedded text is unchanged keeps its vector, so a second run makes no
+embedding calls at all. `seed:knowledge` re-embeds all 48 disease rows on every
+run, so repeating `db:setup` costs 48 calls even when nothing changed. That is
+worth knowing before running it against a project with a small Gemini quota.
+
+Skip this and the app starts fine, but two features answer `503`:
+`POST /api/crops/recommend` (crop advice) and diagnosis, which needs the disease
+knowledge base. The server warns at boot when either corpus is empty, naming the
+command — if you see that warning in the logs, this is the section it points at.
+
 ## Review comments
 
 Every comment gets one of two replies:
