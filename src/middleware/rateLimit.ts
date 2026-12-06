@@ -40,6 +40,24 @@ export const aiLimiter = rateLimit({
 });
 
 /**
+ * Crop recommendations spend Gemini capacity like the AI routes, but they
+ * get their own counter: advice traffic from a farmer must not throttle a
+ * voice session on the same shared IP, and a non-farmer account that cannot
+ * use the farmer-only AI routes must not debit that budget either.
+ */
+export const cropAdviceLimiter = rateLimit({
+  ...base,
+  windowMs: 60 * 1000,
+  limit: env.AI_RATE_LIMIT_MAX,
+  message: {
+    success: false,
+    code: 'rate_limited',
+    message: 'Too many AI requests. Please try again shortly.',
+    message_bn: 'অনেকবার এআই অনুরোধ করা হয়েছে। একটু পরে আবার চেষ্টা করুন।',
+  },
+});
+
+/**
  * Broad per-IP ceiling for every API route.
  *
  * The per-router limiters (authLimiter, aiLimiter) only cover the routers that
