@@ -1,0 +1,336 @@
+import crypto from 'crypto';
+import request from 'supertest';
+import { Role, UserStatus } from '../src/generated/prisma/client';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+/**
+ * The recommendation pipeline: retrieve, then generate.
+ *
+ * Gemini is stubbed. Not to make the test cheap — to make it about the parts
+ * that can be wrong in a way a farmer would notice: whether a crop outside the
+ * chosen soil and season can come back, whether the card's name and photo come
+ * from the corpus or from the model's imagination, and whether an unusable
+ * model answer fails loudly instead of quietly showing two crops.
+ *
+ * The real corpus is used, so this also proves the seeded rows answer a query.
+ */
+
+const gemini = vi.hoisted(() => ({
+  embedding: [] as number[],
+  reply: null as null | (() => Promise<string>),
+}));
+
+vi.mock('../src/services/rag/gemini', () => ({
+  VISION_MODEL: 'stub-model',
+  requireGeminiKey: () => 'stub-key',
+  getEmbedding: async () => {
+    if (gemini.embedding.length === 0) throw new Error('no embedding configured');
+    return gemini.embedding;
+  },
+  generateContent: async () => {
+    if (!gemini.reply) throw new Error('no reply configured');
+    return gemini.reply();
+  },
+  stripJsonFence: (text: string) =>
+    text.replace(/```json/gi, '').replace(/```/g, '').trim(),
+}));
+
+import app from '../src/app';
+import prisma from '../src/config/db';
+import { hashPassword } from '../src/lib/password';
+import { normalizeMobile } from '../src/lib/phone';
+import {
+  adviceQueryText,
+  readPicks,
+  recommendCrops,
+  retrieveCandidates,
+  type RecommendInput,
+} from '../src/services/rag/cropAdvice';
+import { expandCropAdviceChunks, loadCropAdviceDataset } from '../src/services/rag/cropAdviceCorpus';
+
+const PASSWORD = 'AdviceTest!23';
+const dataset = loadCropAdviceDataset();
+const chunks = expandCropAdviceChunks(dataset);
+
+const createdUserIds: string[] = [];
+let farmerToken = '';
+let farmerId = '';
+
+/** A stable non-zero vector: cosine against a zero vector is undefined in SQL. */
+function fakeVector(seed: string): number[] {
+  const out = new Array<number>(768);
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  for (let i = 0; i < 768; i += 1) {
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    out[i] = (((h >>> 0) % 2000) - 1000) / 1000;
+  }
+  return out;
+}
+
+const baseInput: RecommendInput = {
+  district: 'বগুড়া',
+  soilType: 'দোআঁশ',
+  season: 'রবি',
+  weatherSummary: 'আজ পরিষ্কার, তাপমাত্রা ২২°',
+  history: [],
+};
+
+/** Crop keys the corpus actually lists for a pair. */
+function corpusKeysFor(soil: string, season: string): Set<string> {
+  return new Set(
+    chunks.filter((c) => c.soil === soil && c.season === season).map((c) => c.cropKey),
+  );
+}
+
+function threePicks(keys: string[]): string {
+  return JSON.stringify({
+    picks: keys.map((key) => ({
+      crop_key: key,
+      reason_bn: `${key} এই মাটি ও মৌসুমে ভালো হয় কারণ এখানে পানি ও তাপমাত্রা উপযুক্ত এবং ঝুঁকি কম।`,
+    })),
+  });
+}
+
+beforeAll(async () => {
+  const user = await prisma.user.create({
+    data: {
+      name: 'Advice Test Farmer',
+      mobileNumber: normalizeMobile(`017${crypto.randomInt(0, 100_000_000).toString().padStart(8, '0')}`)!,
+      passwordHash: await hashPassword(PASSWORD),
+      role: Role.FARMER,
+      status: UserStatus.ACTIVE,
+      location: 'বগুড়া',
+      farmerProfile: { create: { landSize: 1.5 } },
+    },
+    select: { id: true, mobileNumber: true, farmerProfile: { select: { id: true } } },
+  });
+  createdUserIds.push(user.id);
+  farmerId = user.farmerProfile!.id;
+
+  const login = await request(app)
+    .post('/api/auth/login')
+    .send({ mobile: user.mobileNumber, password: PASSWORD });
+  expect(login.status, JSON.stringify(login.body)).toBe(200);
+  farmerToken = login.body.access as string;
+
+  gemini.embedding = fakeVector('বগুড়া|দোআঁশ|রবি');
+});
+
+afterAll(async () => {
+  await prisma.cropRecommendation.deleteMany({ where: { farmerId } });
+  await prisma.farmer.deleteMany({ where: { userId: { in: createdUserIds } } });
+  await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
+});
+
+describe('retrieval', () => {
+  it('returns only crops the corpus lists for that soil and season', async () => {
+    const { rows, widened } = await retrieveCandidates(baseInput, gemini.embedding);
+    const allowed = corpusKeysFor(baseInput.soilType, baseInput.season);
+
+    expect(widened).toBe(false);
+    expect(rows.length).toBeGreaterThanOrEqual(3);
+    for (const row of rows) {
+      expect(allowed.has(row.crop_key), `${row.crop_key} is not listed for this pair`).toBe(true);
+    }
+  });
+
+  it('never leaks a crop from another season', async () => {
+    const rabi = await retrieveCandidates(baseInput, gemini.embedding);
+    const kharif2 = await retrieveCandidates(
+      { ...baseInput, season: 'খরিফ-২' },
+      gemini.embedding,
+    );
+    const rabiOnly = [...corpusKeysFor('দোআঁশ', 'রবি')].filter(
+      (key) => !corpusKeysFor('দোআঁশ', 'খরিফ-২').has(key),
+    );
+    expect(rabiOnly.length).toBeGreaterThan(0);
+    const kharifKeys = new Set(kharif2.rows.map((row) => row.crop_key));
+    for (const key of rabiOnly) {
+      expect(kharifKeys.has(key), `${key} belongs to রবি only`).toBe(false);
+    }
+    expect(rabi.rows.length).toBeGreaterThan(0);
+  });
+});
+
+describe('readPicks', () => {
+  const allowed = new Set(['potato', 'tomato', 'maize']);
+
+  it('drops a crop that is not in the candidate list', () => {
+    const picks = readPicks(
+      JSON.stringify({
+        picks: [
+          { crop_key: 'potato', reason_bn: 'দোআঁশ মাটিতে আলু ভালো হয়, কারণ মাটি আলগা থাকে।' },
+          { crop_key: 'mango', reason_bn: 'এই ফসলটি তালিকায় নেই, তাই এটি বাদ যাওয়া উচিত।' },
+        ],
+      }),
+      allowed,
+    );
+    expect(picks.map((pick) => pick.crop_key)).toEqual(['potato']);
+  });
+
+  it('drops a label that is not a reason', () => {
+    const picks = readPicks(
+      JSON.stringify({ picks: [{ crop_key: 'potato', reason_bn: 'ভালো' }] }),
+      allowed,
+    );
+    expect(picks).toEqual([]);
+  });
+
+  it('drops duplicates and survives a markdown fence', () => {
+    const picks = readPicks(
+      '```json\n' +
+        JSON.stringify({
+          picks: [
+            { crop_key: 'potato', reason_bn: 'দোআঁশ মাটিতে আলু ভালো হয়, কারণ মাটি আলগা থাকে।' },
+            { crop_key: 'potato', reason_bn: 'একই ফসল দুইবার এলেই একটি বাদ যাবে, কারণ কার্ড তিনটি।' },
+          ],
+        }) +
+        '\n```',
+      allowed,
+    );
+    expect(picks).toHaveLength(1);
+  });
+
+  it('returns nothing for a reply that is not JSON', () => {
+    expect(readPicks('আমি একটি সুপারিশ দিতে পারছি না।', allowed)).toEqual([]);
+  });
+});
+
+describe('generation', () => {
+  it('takes the name, photo and description from the corpus, not the model', async () => {
+    const allowed = [...corpusKeysFor('দোআঁশ', 'রবি')].slice(0, 3);
+    gemini.reply = async () => threePicks(allowed);
+
+    const { results } = await recommendCrops(baseInput);
+    expect(results).toHaveLength(3);
+
+    for (const pick of results) {
+      const chunk = chunks.find(
+        (c) =>
+          c.cropKey === pick.crop_key && c.soil === 'দোআঁশ' && c.season === 'রবি',
+      );
+      expect(chunk, pick.crop_key).toBeDefined();
+      expect(pick.name_bn).toBe(chunk!.nameBn);
+      expect(pick.description_bn).toBe(chunk!.descriptionBn);
+      expect(pick.image_url).toBe(chunk!.imageUrl);
+      expect(pick.image_url.startsWith('https://')).toBe(true);
+      expect(pick.image_credit).not.toBe('');
+      // The model's half is the reason, and only the reason.
+      expect(pick.reason_bn).toContain('কারণ');
+      expect(pick.rank).toBe(results.indexOf(pick) + 1);
+    }
+  });
+
+  it('asks again when the first answer invents a crop, then fails loudly', async () => {
+    let calls = 0;
+    gemini.reply = async () => {
+      calls += 1;
+      return JSON.stringify({
+        picks: [
+          { crop_key: 'mango', reason_bn: 'এই ফসলটি তথ্যভাণ্ডারে নেই, তাই এটি গ্রহণ করা যাবে না।' },
+          { crop_key: 'jute', reason_bn: 'এই ফসলটিও এই মৌসুমের তালিকায় নেই, তাই বাদ যাবে।' },
+          { crop_key: 'wheat', reason_bn: 'এই ফসলটিও তালিকার বাইরে, তাই উত্তরে রাখা যাবে না।' },
+        ],
+      });
+    };
+
+    await expect(recommendCrops(baseInput)).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'advice_generation_failed',
+    });
+    expect(calls, 'one retry, then a real failure').toBe(2);
+  });
+
+  it('fails rather than showing two crops', async () => {
+    gemini.reply = async () =>
+      JSON.stringify({
+        picks: [
+          { crop_key: 'potato', reason_bn: 'দোআঁশ মাটিতে আলু ভালো হয়, কারণ মাটি আলগা থাকে।' },
+          { crop_key: 'tomato', reason_bn: 'দোআঁশ মাটিতে টমেটো ভালো হয়, তবে পানি জমতে দেওয়া যাবে না।' },
+        ],
+      });
+
+    await expect(recommendCrops(baseInput)).rejects.toMatchObject({
+      code: 'advice_generation_failed',
+    });
+  });
+
+  it('says the corpus is not ready when a season has no rows at all', async () => {
+    await expect(
+      recommendCrops({ ...baseInput, season: 'শরৎ' }),
+    ).rejects.toMatchObject({ code: 'advice_corpus_unavailable' });
+  });
+
+  it('puts the field into the embedded question', () => {
+    const text = adviceQueryText(baseInput);
+    expect(text).toContain('বগুড়া');
+    expect(text).toContain('দোআঁশ');
+    expect(text).toContain('রবি');
+    expect(text).toContain('পরিষ্কার');
+  });
+});
+
+describe('POST /api/crops/recommend', () => {
+  it('answers with three crops the card can render, and saves the answer', async () => {
+    const allowed = [...corpusKeysFor('দোআঁশ', 'রবি')].slice(0, 3);
+    gemini.reply = async () => threePicks(allowed);
+
+    const res = await request(app)
+      .post('/api/crops/recommend')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ district: 'বগুড়া', soil_type: 'দোআঁশ', season: 'রবি' });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const advice = res.body.advice;
+    expect(advice.results).toHaveLength(3);
+    expect(typeof advice.weather_included).toBe('boolean');
+    expect(advice.district).toBe('বগুড়া');
+    for (const result of advice.results) {
+      expect(result.crop_key).toBeTruthy();
+      expect(result.name_bn).toBeTruthy();
+      expect(result.description_bn.length).toBeGreaterThan(20);
+      expect(result.image_url).toMatch(/^https:\/\//);
+      expect(result.reason_bn.length).toBeGreaterThan(20);
+      expect(result.score).toBeGreaterThan(0);
+    }
+
+    const saved = await prisma.cropRecommendation.findMany({
+      where: { farmerId },
+      orderBy: { createdAt: 'desc' },
+      take: 1,
+    });
+    expect(saved).toHaveLength(1);
+    expect(saved[0].district).toBe('বগুড়া');
+    expect(Array.isArray(saved[0].results)).toBe(true);
+    expect((saved[0].results as unknown[]).length).toBe(3);
+  });
+
+  it('rejects a soil the form does not offer', async () => {
+    const res = await request(app)
+      .post('/api/crops/recommend')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ district: 'বগুড়া', soil_type: 'অজানা মাটি', season: 'রবি' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('validation_error');
+  });
+
+  it('returns 503, not a weaker answer, when the model cannot answer', async () => {
+    gemini.reply = async () => {
+      throw new Error('Gemini returned an empty response');
+    };
+
+    const res = await request(app)
+      .post('/api/crops/recommend')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ district: 'বগুড়া', soil_type: 'দোআঁশ', season: 'রবি' });
+
+    expect(res.status).toBe(503);
+    // The Bangla line is what the farmer sees; there is no fallback list.
+    expect(res.body.message_bn).toBeTruthy();
+  });
+});

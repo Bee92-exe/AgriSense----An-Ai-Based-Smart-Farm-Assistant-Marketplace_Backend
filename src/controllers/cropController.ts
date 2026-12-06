@@ -9,53 +9,24 @@ import {
   fetchWeather,
   type WeatherReportPayload,
 } from '../services/weatherService';
+import {
+  adviceHistory,
+  recommendCrops as recommendCropsForFarmer,
+} from '../services/rag/cropAdvice';
 
 /**
  * Reference data and crop advice.
  *
- * The ranking is a transparent rule table, not a model: it is auditable and it
- * never invents a reason. It now also reads the district's forecast — the same
- * one the weather screen shows — and `weather_included` is reported honestly:
- * false only when the forecast genuinely could not be fetched.
+ * The ranking is retrieval plus generation, not a rule table: the corpus
+ * decides which crops are possible for the chosen soil and season, the model
+ * orders them and writes the reason, and the corpus supplies the name, photo
+ * and description the card shows. `weather_included` is reported honestly —
+ * false only when the forecast genuinely could not be fetched — and there is no
+ * fallback ranking, so an outage is a 503 rather than a quieter answer.
  */
 
 const SOIL_TYPES = ['দোআঁশ', 'এঁটেল', 'বালু', 'পলি', 'লবণাক্ত'];
 const SEASONS = ['রবি', 'খরিফ-১', 'খরিফ-২'];
-
-interface Ranked {
-  crop: string;
-  base: number;
-  reason: string;
-}
-
-/// Only the three crops the app models (`CropType` in enums.dart). Anything else
-/// would be parsed back as Rice on the device, so the server never offers it.
-const BY_SEASON: Record<string, Ranked[]> = {
-  রবি: [
-    { crop: 'potato', base: 0.9, reason: 'শীতের কম তাপমাত্রা ও কুয়াশা আলুর অঙ্কুরোদগমের জন্য উপযোগী।' },
-    { crop: 'tomato', base: 0.78, reason: 'শীতকালে টমেটোতে রোগ কম হয়, দামও ভালো পাওয়া যায়।' },
-    { crop: 'rice', base: 0.6, reason: 'বোরো ধানের জন্য শীতকাল সেচ ও পরিচর্যা বেশি লাগে।' },
-  ],
-  'খরিফ-১': [
-    { crop: 'rice', base: 0.88, reason: 'খরিফ-১ মৌসুমে বোরো ধানের প্রধান চাষ সময়।' },
-    { crop: 'tomato', base: 0.55, reason: 'গরমে টমেটোতে পোকা ও ভাইরাসের ঝুঁকি বেশি।' },
-    { crop: 'potato', base: 0.4, reason: 'গরমে আলুর বীজ বপন ভালো ফল দেয় না।' },
-  ],
-  'খরিফ-২': [
-    { crop: 'rice', base: 0.9, reason: 'বর্ষায় আমন ধান সবচেয়ে বেশি চাষ হয়।' },
-    { crop: 'tomato', base: 0.62, reason: 'বর্ষায় টমেটোর চারা ভালো হয়, তবে পানি নিষ্কাশন দরকার।' },
-    { crop: 'potato', base: 0.35, reason: 'বর্ষায় আলুতে নাবি ধসার ঝুঁকি খুব বেশি।' },
-  ],
-};
-
-/** Small, explicit soil adjustments — enough to change the order, not to fake precision. */
-const SOIL_BIAS: Record<string, Record<string, number>> = {
-  'দোআঁশ': { rice: 0.03, potato: 0.03, tomato: 0.02 },
-  এঁটেল: { rice: 0.04, potato: -0.03 },
-  বালু: { potato: 0.02, rice: -0.05 },
-  পলি: { rice: 0.04, tomato: 0.01 },
-  লবণাক্ত: { rice: 0.01, potato: -0.06, tomato: -0.05 },
-};
 
 export const getSoilTypes = (_req: AuthRequest, res: Response): void => {
   res.status(200).json({ success: true, soil_types: SOIL_TYPES });
@@ -72,18 +43,16 @@ export const getDistricts = (_req: AuthRequest, res: Response): void => {
 };
 
 /**
- * What the forecast changes in the ranking, and why.
+ * The forecast in one sentence, for the generator.
  *
- * Three transparent rules over the next three days — no model, no invented
- * precision. A rule that did not fire contributes nothing and says nothing, so
- * the reason text only mentions weather the answer actually used.
+ * A summary, not a score: the old rule table translated rain and temperature
+ * into per-crop numbers, which is exactly the judgement the model is now making
+ * from the same facts. Handing it the raw numbers keeps the reasoning in one
+ * place instead of half in TypeScript and half in the prompt.
  */
-function weatherBias(report: WeatherReportPayload): {
-  scores: Record<string, number>;
-  note: string;
-} {
+function weatherBrief(report: WeatherReportPayload): string {
   const days = report.forecast.slice(0, 3);
-  const rainMm = days.reduce((sum, day) => sum + day.rain_mm, 0);
+  const rain = days.reduce((sum, day) => sum + day.rain_mm, 0);
   const maxTemp = days.length
     ? Math.max(...days.map((day) => day.max_c))
     : report.current.temp_c;
@@ -91,29 +60,11 @@ function weatherBias(report: WeatherReportPayload): {
     ? Math.min(...days.map((day) => day.min_c))
     : report.current.temp_c;
 
-  const scores: Record<string, number> = {};
-  const add = (crop: string, delta: number): void => {
-    scores[crop] = (scores[crop] ?? 0) + delta;
-  };
-  const notes: string[] = [];
-
-  if (rainMm >= 20) {
-    add('rice', 0.04);
-    add('potato', -0.06);
-    add('tomato', -0.04);
-    notes.push(`৩ দিনে বৃষ্টি ${Math.round(rainMm)} মিমি`);
-  }
-  if (maxTemp >= 35) {
-    add('tomato', -0.06);
-    add('potato', -0.02);
-    notes.push(`সর্বোচ্চ তাপমাত্রা ${Math.round(maxTemp)}°`);
-  }
-  if (minTemp <= 12) {
-    add('potato', 0.05);
-    add('tomato', -0.02);
-    notes.push(`সর্বনিম্ন তাপমাত্রা ${Math.round(minTemp)}°`);
-  }
-  return { scores, note: notes.join(' · ') };
+  return (
+    `আজ ${report.current.condition}, তাপমাত্রা ${Math.round(report.current.temp_c)}°; ` +
+    `আগামী ৩ দিনে বৃষ্টি প্রায় ${Math.round(rain)} মিমি, ` +
+    `তাপমাত্রা ${Math.round(minTemp)}°–${Math.round(maxTemp)}°`
+  );
 }
 
 export const recommendCrops = async (
@@ -123,8 +74,9 @@ export const recommendCrops = async (
   const { district, soil_type: soilType, season } = req.body as Record<string, string | undefined>;
   const chosenSeason = (season ?? '').trim();
   const chosenSoil = (soilType ?? '').trim();
+  const chosenDistrict = (district ?? '').trim();
 
-  if (!district || !chosenSoil || !chosenSeason) {
+  if (!chosenDistrict || !chosenSoil || !chosenSeason) {
     throw new AppError(
       400,
       'validation_error',
@@ -142,53 +94,42 @@ export const recommendCrops = async (
       'মৌসুম সঠিক নয়।',
     );
   }
+  if (!SOIL_TYPES.includes(chosenSoil)) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'Unknown soil type',
+      [{ field: 'soil_type', message: 'Unknown soil type', message_bn: 'মাটির ধরন সঠিক নয়।' }],
+      'মাটির ধরন সঠিক নয়।',
+    );
+  }
 
   // The district saved at registration is Bangla, which the weather table
   // already accepts. A district we cannot fetch for is not a failure of the
-  // ranking — the answer simply reports that the forecast was left out.
+  // pipeline — the answer simply reports that the forecast was left out, and
+  // the prompt is told not to guess at it.
   let weather: WeatherReportPayload | null = null;
   try {
-    weather = await fetchWeather(district.trim(), env.WEATHER_CACHE_MINUTES);
+    weather = await fetchWeather(chosenDistrict, env.WEATHER_CACHE_MINUTES);
   } catch {
     weather = null;
   }
-  const forecastBias = weather ? weatherBias(weather) : null;
-  const weatherSummary = weather
-    ? [
-        `${weather.current.condition} ${Math.round(weather.current.temp_c)}°`,
-        forecastBias?.note,
-      ]
-        .filter((part) => Boolean(part))
-        .join(' · ')
-    : '';
 
-  const table = BY_SEASON[chosenSeason] ?? [];
-  const bias = SOIL_BIAS[chosenSoil] ?? {};
+  // Memory is read before generation, not after: the model is told what this
+  // farmer was advised last time so a repeat question gets a consistent answer
+  // and a changed input gets an answer that says what changed.
+  const userId = req.user?.id;
+  const farmer = userId
+    ? await prisma.farmer.findUnique({ where: { userId }, select: { id: true } })
+    : null;
 
-  const results = table
-    .map((entry) => ({
-      crop: entry.crop,
-      score: Math.max(
-        0,
-        Math.min(
-          1,
-          entry.base +
-            (bias[entry.crop] ?? 0) +
-            (forecastBias?.scores[entry.crop] ?? 0),
-        ),
-      ),
-      reason_bn: forecastBias
-        ? `${entry.reason} ${chosenSoil} মাটি, ${chosenSeason} মৌসুম ও ${district} জেলার আবহাওয়া (${weatherSummary}) বিবেচনায় রাখা হয়েছে।`
-        : `${entry.reason} ${chosenSoil} মাটি ও ${chosenSeason} মৌসুম বিবেচনায় রাখা হয়েছে।`,
-    }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 3)
-    .map((entry, index) => ({
-      rank: index + 1,
-      crop: entry.crop,
-      reason_bn: entry.reason_bn,
-      score: Math.round(entry.score * 100) / 100,
-    }));
+  const { results } = await recommendCropsForFarmer({
+    district: chosenDistrict,
+    soilType: chosenSoil,
+    season: chosenSeason,
+    weatherSummary: weather ? weatherBrief(weather) : null,
+    history: farmer ? await adviceHistory(farmer.id) : [],
+  });
 
   // Saved so the farmer can return to the answer they were shown. A failed save
   // must not cost them the advice, so the insert is best-effort: without a
@@ -196,30 +137,23 @@ export const recommendCrops = async (
   // the answer is still returned.
   let adviceId = `local_${Date.now()}`;
   let createdAt = new Date();
-  const userId = req.user?.id;
-  if (userId) {
+  if (farmer) {
     try {
-      const farmer = await prisma.farmer.findUnique({
-        where: { userId },
-        select: { id: true },
+      const saved = await prisma.cropRecommendation.create({
+        data: {
+          farmerId: farmer.id,
+          district: chosenDistrict,
+          soilType: chosenSoil,
+          season: chosenSeason,
+          // The same value the response reports: the forecast shaped the answer,
+          // so a saved answer that omitted it would be a different answer from
+          // the one the farmer saw.
+          weatherIncluded: weather !== null,
+          results: results as unknown as Prisma.InputJsonValue,
+        },
       });
-      if (farmer) {
-        const saved = await prisma.cropRecommendation.create({
-          data: {
-            farmerId: farmer.id,
-            district: district.trim(),
-            soilType: chosenSoil,
-            season: chosenSeason,
-            // The same value the response reports: the forecast now shapes the
-            // ranking, so a saved answer that omitted it would be a different
-            // answer from the one the farmer saw.
-            weatherIncluded: weather !== null,
-            results: results as unknown as Prisma.InputJsonValue,
-          },
-        });
-        adviceId = saved.id;
-        createdAt = saved.createdAt;
-      }
+      adviceId = saved.id;
+      createdAt = saved.createdAt;
     } catch {
       // The advice is the answer; history is a convenience.
     }
@@ -231,7 +165,7 @@ export const recommendCrops = async (
       id: adviceId,
       weather_included: weather !== null,
       results,
-      district,
+      district: chosenDistrict,
       soil_type: chosenSoil,
       season: chosenSeason,
       created_at: createdAt.toISOString(),
