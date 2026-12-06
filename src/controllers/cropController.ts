@@ -12,6 +12,7 @@ import {
 import {
   adviceHistory,
   recommendCrops as recommendCropsForFarmer,
+  type AdviceTurn,
 } from '../services/rag/cropAdvice';
 
 /**
@@ -118,17 +119,39 @@ export const recommendCrops = async (
   // Memory is read before generation, not after: the model is told what this
   // farmer was advised last time so a repeat question gets a consistent answer
   // and a changed input gets an answer that says what changed.
+  //
+  // Both reads are best-effort, like the save below. Neither is needed to
+  // produce advice, so a fault on the profile or history table must not turn a
+  // working recommendation into a 500 — the answer degrades to "no memory",
+  // which is what a first-time farmer gets anyway.
   const userId = req.user?.id;
-  const farmer = userId
-    ? await prisma.farmer.findUnique({ where: { userId }, select: { id: true } })
-    : null;
+  let farmer: { id: string } | null = null;
+  if (userId) {
+    try {
+      farmer = await prisma.farmer.findUnique({
+        where: { userId },
+        select: { id: true },
+      });
+    } catch {
+      farmer = null;
+    }
+  }
 
-  const { results } = await recommendCropsForFarmer({
+  let history: AdviceTurn[] = [];
+  if (farmer) {
+    try {
+      history = await adviceHistory(farmer.id);
+    } catch {
+      history = [];
+    }
+  }
+
+  const results = await recommendCropsForFarmer({
     district: chosenDistrict,
     soilType: chosenSoil,
     season: chosenSeason,
     weatherSummary: weather ? weatherBrief(weather) : null,
-    history: farmer ? await adviceHistory(farmer.id) : [],
+    history,
   });
 
   // Saved so the farmer can return to the answer they were shown. A failed save

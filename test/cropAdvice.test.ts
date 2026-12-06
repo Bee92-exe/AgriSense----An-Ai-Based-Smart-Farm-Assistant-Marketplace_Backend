@@ -115,7 +115,11 @@ async function seedCorpus(): Promise<void> {
 
   for (const chunk of chunks) {
     if (present.has(chunk.chunkId)) continue;
-    await prisma.$executeRaw`
+    // RETURNING, not the loop variable: another writer may have inserted this
+    // id between the scan above and this statement, and `DO NOTHING` then
+    // inserts nothing. Recording it anyway would make teardown delete a row
+    // this file never created.
+    const inserted = await prisma.$queryRaw<Array<{ chunk_id: string }>>`
       INSERT INTO "crop_advice_chunks"
         (chunk_id, crop_key, name_bn, name_en, image_url, description_bn,
          soil, season, content, metadata, embedding)
@@ -126,8 +130,9 @@ async function seedCorpus(): Promise<void> {
         ${`[${fakeVector(chunk.embeddingText).join(',')}]`}::vector
       )
       ON CONFLICT (chunk_id) DO NOTHING
+      RETURNING chunk_id
     `;
-    seededChunkIds.push(chunk.chunkId);
+    for (const row of inserted) seededChunkIds.push(row.chunk_id);
   }
 }
 
@@ -171,10 +176,9 @@ afterAll(async () => {
 
 describe('retrieval', () => {
   it('returns only crops the corpus lists for that soil and season', async () => {
-    const { rows, widened } = await retrieveCandidates(baseInput, gemini.embedding);
+    const rows = await retrieveCandidates(baseInput, gemini.embedding);
     const allowed = corpusKeysFor(baseInput.soilType, baseInput.season);
 
-    expect(widened).toBe(false);
     expect(rows.length).toBeGreaterThanOrEqual(3);
     for (const row of rows) {
       expect(allowed.has(row.crop_key), `${row.crop_key} is not listed for this pair`).toBe(true);
@@ -191,11 +195,11 @@ describe('retrieval', () => {
       (key) => !corpusKeysFor('দোআঁশ', 'খরিফ-২').has(key),
     );
     expect(rabiOnly.length).toBeGreaterThan(0);
-    const kharifKeys = new Set(kharif2.rows.map((row) => row.crop_key));
+    const kharifKeys = new Set(kharif2.map((row) => row.crop_key));
     for (const key of rabiOnly) {
       expect(kharifKeys.has(key), `${key} belongs to রবি only`).toBe(false);
     }
-    expect(rabi.rows.length).toBeGreaterThan(0);
+    expect(rabi.length).toBeGreaterThan(0);
   });
 });
 
@@ -248,7 +252,7 @@ describe('generation', () => {
     const allowed = [...corpusKeysFor('দোআঁশ', 'রবি')].slice(0, 3);
     gemini.reply = async () => threePicks(allowed);
 
-    const { results } = await recommendCrops(baseInput);
+    const results = await recommendCrops(baseInput);
     expect(results).toHaveLength(3);
 
     for (const pick of results) {
@@ -375,5 +379,24 @@ describe('POST /api/crops/recommend', () => {
     expect(res.status).toBe(503);
     // The Bangla line is what the farmer sees; there is no fallback list.
     expect(res.body.message_bn).toBeTruthy();
+  });
+
+  it('keeps the upstream error text out of the response', async () => {
+    // Gemini echoes request details back, including the tail of the key's
+    // project, and the error handler returns AppError.message verbatim. A
+    // provider message in the body would be an information leak.
+    const upstreamSecret = 'projects/agrisense-prod-4711/locations/global';
+    gemini.reply = async () => {
+      throw new Error(`429 quota exceeded for ${upstreamSecret}`);
+    };
+
+    const res = await request(app)
+      .post('/api/crops/recommend')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ district: 'বগুড়া', soil_type: 'দোআঁশ', season: 'রবি' });
+
+    expect(res.status).toBe(503);
+    expect(JSON.stringify(res.body)).not.toContain('agrisense-prod-4711');
+    expect(res.body.message).toBe('The generation request failed');
   });
 });

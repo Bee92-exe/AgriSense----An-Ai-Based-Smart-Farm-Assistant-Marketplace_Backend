@@ -43,9 +43,13 @@ npm run db:setup
 
 That runs `prisma migrate deploy`, then both RAG seeders. The seeders are not
 migrations because they need `GEMINI_API_KEY` and one embedding call per row —
-48 for the disease knowledge base, 81 for the crop-advice corpus. They are
-idempotent: unchanged rows keep the embedding they already have, so a second run
-costs almost nothing.
+48 for the disease knowledge base, 81 for the crop-advice corpus.
+
+Both are idempotent, but only `seed:crop-advice` reuses embeddings: a chunk
+whose embedded text is unchanged keeps its vector, so a second run makes no
+embedding calls at all. `seed:knowledge` re-embeds all 48 disease rows on every
+run, so repeating `db:setup` costs 48 calls even when nothing changed. That is
+worth knowing before running it against a project with a small Gemini quota.
 
 Skip this and the app starts fine, but two features answer `503`:
 `POST /api/crops/recommend` (crop advice) and diagnosis, which needs the disease

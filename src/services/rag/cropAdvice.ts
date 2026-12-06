@@ -105,18 +105,23 @@ export function adviceQueryText(input: RecommendInput): string {
 /**
  * Crops the corpus lists for this pair, best match first.
  *
- * The pair filter is exact and complete — it is the recall step. Similarity
- * only orders the survivors and supplies the number on the card, which is why
- * a thin pair still returns everything it has rather than the top three of a
- * ranking nobody asked for.
+ * The pair filter is exact and complete — it is the recall step, and it is the
+ * whole reason the answer is about this farmer's field. Similarity only orders
+ * the survivors and supplies the number on the card.
+ *
+ * There is deliberately no widening here. An earlier revision fell back to the
+ * season alone when a pair looked thin, which quietly turned a saline/rabi
+ * request into a loam answer: the soil filter is not a preference to relax when
+ * data is missing, it is the claim the screen makes. A pair with too few rows
+ * is a seeding problem, and the caller reports it as one.
  */
 export async function retrieveCandidates(
   input: RecommendInput,
   embedding: number[],
-): Promise<{ rows: CandidateRow[]; widened: boolean }> {
+): Promise<CandidateRow[]> {
   const vector = `[${embedding.join(',')}]`;
 
-  const exact = await prisma.$queryRaw<CandidateRow[]>`
+  return prisma.$queryRaw<CandidateRow[]>`
     SELECT chunk_id, crop_key, name_bn, name_en, image_url, description_bn,
            content, metadata,
            1 - (embedding <=> ${vector}::vector) AS similarity
@@ -127,29 +132,9 @@ export async function retrieveCandidates(
      ORDER BY embedding <=> ${vector}::vector
      LIMIT ${CANDIDATE_LIMIT}
   `;
-  if (exact.length >= 3) return { rows: exact, widened: false };
-
-  // A pair this thin is a data gap, not a farmer error. The season is the
-  // stronger agronomic constraint of the two, so widening keeps the answer in
-  // the right half of the year instead of failing outright.
-  const wider = await prisma.$queryRaw<CandidateRow[]>`
-    SELECT chunk_id, crop_key, name_bn, name_en, image_url, description_bn,
-           content, metadata,
-           1 - (embedding <=> ${vector}::vector) AS similarity
-      FROM "crop_advice_chunks"
-     WHERE embedding IS NOT NULL
-       AND season = ${input.season}
-     ORDER BY embedding <=> ${vector}::vector
-     LIMIT ${CANDIDATE_LIMIT}
-  `;
-  return { rows: wider, widened: true };
 }
 
-function buildPrompt(
-  input: RecommendInput,
-  rows: CandidateRow[],
-  widened: boolean,
-): string {
+function buildPrompt(input: RecommendInput, rows: CandidateRow[]): string {
   const candidates = rows
     .map((row, index) => {
       const facts = [
@@ -191,7 +176,7 @@ function buildPrompt(
 - মৌসুম: ${input.season}
 - ${weatherLine}
 
-${widened ? 'লক্ষ্য: এই মাটি-মৌসুম জোড়ার জন্য তথ্যভাণ্ডারে তিনটি ফসল ছিল না, তাই একই মৌসুমের অন্য মাটির ফসলও দেখানো হয়েছে। কারণ লেখার সময় মাটির কথা সতর্কভাবে বলবে।\n' : ''}এই কৃষকের আগের জিজ্ঞাসা:
+এই কৃষকের আগের জিজ্ঞাসা:
 ${memory}
 
 তথ্যভাণ্ডার (শুধু এই ফসলগুলো থেকে বাছাই করবে):
@@ -248,26 +233,31 @@ export function readPicks(raw: string, allowed: Set<string>): RawPick[] {
 /** One Bangla sentence for "the advice service is down", used by both halves. */
 const UNAVAILABLE_BN = 'পরামর্শ সেবা এখন সাড়া দিচ্ছে না। কিছুক্ষণ পর আবার চেষ্টা করুন।';
 
-export async function recommendCrops(input: RecommendInput): Promise<{
-  results: AdvicePick[];
-  widened: boolean;
-}> {
+export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[]> {
   // An upstream failure is a 503, not a 500: the request was fine and the
   // service is temporarily unable to answer. The client shows its retry state
   // on either, but the difference is what an operator reads in the logs.
+  //
+  // The client message is fixed and the upstream text goes to the log. The
+  // error handler returns `AppError.message` to the caller verbatim, so putting
+  // a provider's response body there would leak it — Gemini echoes request
+  // details back, including the tail of the API key's project.
   let embedding: number[];
   try {
     embedding = await getEmbedding(adviceQueryText(input));
   } catch (error) {
+    console.warn(
+      `[advice] embedding failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+    );
     throw new AppError(
       503,
       'advice_retrieval_unavailable',
-      `Embedding failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+      'The embedding request failed',
       undefined,
       UNAVAILABLE_BN,
     );
   }
-  const { rows, widened } = await retrieveCandidates(input, embedding);
+  const rows = await retrieveCandidates(input, embedding);
 
   if (rows.length < 3) {
     throw new AppError(
@@ -280,7 +270,7 @@ export async function recommendCrops(input: RecommendInput): Promise<{
   }
 
   const byKey = new Map(rows.map((row) => [row.crop_key, row]));
-  const prompt = buildPrompt(input, rows, widened);
+  const prompt = buildPrompt(input, rows);
 
   // One retry, with the failure named. A model that returned two picks or an
   // invented crop_key usually corrects itself when told exactly what was wrong;
@@ -297,11 +287,15 @@ export async function recommendCrops(input: RecommendInput): Promise<{
       );
     } catch (error) {
       // No point retrying a refused request: `generateContent` already retried
-      // the transient failures it knows about.
+      // the transient failures it knows about. The detail is logged, not
+      // returned — see the note on the embedding failure above.
+      console.warn(
+        `[advice] generation failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
       throw new AppError(
         503,
         'advice_generation_failed',
-        `Generation failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+        'The generation request failed',
         undefined,
         UNAVAILABLE_BN,
       );
@@ -320,7 +314,7 @@ export async function recommendCrops(input: RecommendInput): Promise<{
     );
   }
 
-  const results: AdvicePick[] = picks.map((pick, index) => {
+  return picks.map((pick, index) => {
     const row = byKey.get(pick.crop_key)!;
     return {
       rank: index + 1,
@@ -334,8 +328,6 @@ export async function recommendCrops(input: RecommendInput): Promise<{
       score: Math.round(Number(row.similarity ?? 0) * 100) / 100,
     };
   });
-
-  return { results, widened };
 }
 
 /** The farmer's last few answers, newest first, as context for the next one. */
