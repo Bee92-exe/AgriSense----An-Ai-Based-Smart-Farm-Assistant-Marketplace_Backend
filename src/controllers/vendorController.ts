@@ -623,7 +623,16 @@ export const getVendorBusiness = async (req: AuthRequest, res: Response): Promis
     (sum, order) => sum + order.details.reduce((lineSum, detail) => lineSum + detail.subtotal, 0),
     0,
   );
-  const commissionPercent = env.PLATFORM_COMMISSION_PERCENT;
+  // The console's saved rate, not the env default: an admin who changes the
+  // commission must not leave vendors reading a different number from the one
+  // the dashboard charges them at. The env value stays as the fallback for a
+  // database with no settings row yet.
+  const commissionSettings = await prisma.platformSetting.findUnique({
+    where: { id: 'singleton' },
+    select: { commissionPercent: true },
+  });
+  const commissionPercent =
+    commissionSettings?.commissionPercent ?? env.PLATFORM_COMMISSION_PERCENT;
   const commission30 = (revenue30 * commissionPercent) / 100;
   const profit30 = revenue30 - commission30;
 

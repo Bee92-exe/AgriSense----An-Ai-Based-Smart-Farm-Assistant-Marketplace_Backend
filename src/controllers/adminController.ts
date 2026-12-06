@@ -569,6 +569,16 @@ function inferSourceFormat(url: string): 'rss' | 'scrape' {
   }
 }
 
+/// A URL without its query string, for anything written to the audit log.
+function redactUrl(value: string): string {
+  try {
+    const parsed = new URL(value);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return value;
+  }
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -734,7 +744,9 @@ export const saveSource = async (req: AuthRequest, res: Response): Promise<void>
     existing ? 'news.source.update' : 'news.source.create',
     'news_source',
     saved.id,
-    `${admin.name} ${existing ? 'updated' : 'added'} news source ${name} (${url})`,
+    // Query strings on a feed URL often carry an access token. The audit log is
+    // read by people who do not need it, so only the origin and path are kept.
+    `${admin.name} ${existing ? 'updated' : 'added'} news source ${name} (${redactUrl(url)})`,
   );
 
   res.status(existing ? 200 : 201).json({ success: true, source: toWireSource(saved) });
