@@ -3,7 +3,7 @@
 #   uv venv --python 3.12 rag/.venv
 #   uv pip install --python rag/.venv/Scripts/python.exe -r rag/requirements.txt
 raganything==1.4.4
-lightrag-hku==1.4.16
+lightrag-hku==1.5.5
 fastapi==0.163.2
 uvicorn==0.55.0
 python-dotenv==1.2.4
