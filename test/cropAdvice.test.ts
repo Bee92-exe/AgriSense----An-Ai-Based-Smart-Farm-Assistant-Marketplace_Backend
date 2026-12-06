@@ -53,6 +53,8 @@ const dataset = loadCropAdviceDataset();
 const chunks = expandCropAdviceChunks(dataset);
 
 const createdUserIds: string[] = [];
+/** Chunks this file inserted, so teardown removes only those. */
+const seededChunkIds: string[] = [];
 let farmerToken = '';
 let farmerId = '';
 
@@ -95,7 +97,43 @@ function threePicks(keys: string[]): string {
   });
 }
 
+/**
+ * Puts the corpus in the database the tests run against.
+ *
+ * CI starts from an empty Postgres container, and the seeder needs a Gemini key
+ * that a test runner has no business holding. The rows are the real dataset
+ * with deterministic stand-in vectors: the ranking they produce is arbitrary,
+ * but every assertion here is about the filter and the fields, not the order.
+ * Rows that already exist are left alone, so a developer's seeded database is
+ * never overwritten and teardown only removes what this file added.
+ */
+async function seedCorpus(): Promise<void> {
+  const existing = await prisma.$queryRaw<Array<{ chunk_id: string }>>`
+    SELECT chunk_id FROM "crop_advice_chunks"
+  `;
+  const present = new Set(existing.map((row) => row.chunk_id));
+
+  for (const chunk of chunks) {
+    if (present.has(chunk.chunkId)) continue;
+    await prisma.$executeRaw`
+      INSERT INTO "crop_advice_chunks"
+        (chunk_id, crop_key, name_bn, name_en, image_url, description_bn,
+         soil, season, content, metadata, embedding)
+      VALUES (
+        ${chunk.chunkId}, ${chunk.cropKey}, ${chunk.nameBn}, ${chunk.nameEn},
+        ${chunk.imageUrl}, ${chunk.descriptionBn}, ${chunk.soil}, ${chunk.season},
+        ${chunk.content}, ${JSON.stringify(chunk.metadata)}::jsonb,
+        ${`[${fakeVector(chunk.embeddingText).join(',')}]`}::vector
+      )
+      ON CONFLICT (chunk_id) DO NOTHING
+    `;
+    seededChunkIds.push(chunk.chunkId);
+  }
+}
+
 beforeAll(async () => {
+  await seedCorpus();
+
   const user = await prisma.user.create({
     data: {
       name: 'Advice Test Farmer',
@@ -122,6 +160,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await prisma.cropRecommendation.deleteMany({ where: { farmerId } });
+  if (seededChunkIds.length > 0) {
+    await prisma.$executeRaw`
+      DELETE FROM "crop_advice_chunks" WHERE chunk_id = ANY (${seededChunkIds}::varchar[])
+    `;
+  }
   await prisma.farmer.deleteMany({ where: { userId: { in: createdUserIds } } });
   await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
 });
