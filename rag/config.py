@@ -73,7 +73,7 @@ def load_settings() -> RagSettings:
 
     return RagSettings(
         host=_env_str("RAG_HOST", "127.0.0.1"),
-        port=_env_int("RAG_PORT", 5060),
+        port=_env_int("RAG_PORT", 5070),
         working_dir=working_dir,
         embedding_model=_env_str("RAG_EMBEDDING_MODEL", "intfloat/multilingual-e5-small"),
         embedding_dim=embedding_dim,

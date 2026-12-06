@@ -107,7 +107,7 @@ EVAL_QUESTIONS: list[dict[str, Any]] = [
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate RAG endpoint")
-    parser.add_argument("--url", default="http://127.0.0.1:5060", help="RAG service base URL")
+    parser.add_argument("--url", default="http://127.0.0.1:5070", help="RAG service base URL")
     parser.add_argument("--api-key", default="", help="Optional x-rag-api-key if hitting Express")
     parser.add_argument("--endpoint", default="/query", help="Endpoint path (/query or /api/rag/query)")
     args = parser.parse_args()

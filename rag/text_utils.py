@@ -171,9 +171,24 @@ def detect_language(text: str) -> str:
 
 
 def expand_banglish_terms(text: str) -> str:
-    """Append Bangla equivalents for recognized romanized-Bangla tokens."""
+    """Append Bangla equivalents (and BanglaDial region hints) for Banglish tokens."""
     tokens = re.findall(r"[a-zA-Z]+", text.lower())
     mapped = [BANGLISH_GLOSSARY[t] for t in tokens if t in BANGLISH_GLOSSARY]
+    region_tokens = {
+        "sylhet",
+        "chittagong",
+        "barisal",
+        "noakhali",
+        "rangpur",
+        "mymensingh",
+        "rajshahi",
+        "kishoreganj",
+        "tangail",
+        "narail",
+        "narsingdi",
+    }
+    if any(t in region_tokens for t in tokens):
+        mapped.extend(["BanglaDial", "dialect", "আঞ্চলিক ভাষা"])
     if not mapped:
         return text
     unique_mapped = list(dict.fromkeys(mapped))

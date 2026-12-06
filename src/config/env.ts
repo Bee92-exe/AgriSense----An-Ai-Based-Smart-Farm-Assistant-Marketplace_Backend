@@ -97,7 +97,7 @@ const envSchema = z.object({
   /// derive the vendor's commission and net payout from real order subtotals.
   PLATFORM_COMMISSION_PERCENT: z.coerce.number().min(0).max(100).default(10),
   /// Base URL of the Python RAG-Anything microservice.
-  RAG_SERVICE_URL: z.string().url().default('http://127.0.0.1:5060'),
+  RAG_SERVICE_URL: z.string().url().default('http://127.0.0.1:5070'),
   /// Optional shared API key for chatbot service-to-service calls to /api/rag/query.
   RAG_API_KEY: z.string().optional(),
   /// Timeout in milliseconds when the Node API calls the Python RAG service.

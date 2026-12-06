@@ -192,6 +192,11 @@ class RagService:
                     logger.warning("Gemini rate limit (429), retrying in %ds...", wait_s)
                     await asyncio.sleep(wait_s)
                     continue
+                if ("503" in msg or "UNAVAILABLE" in msg) and attempt < 3:
+                    wait_s = 3 * (attempt + 1)
+                    logger.warning("Gemini transient 503, retrying in %ds...", wait_s)
+                    await asyncio.sleep(wait_s)
+                    continue
                 raise
         return ""
 
