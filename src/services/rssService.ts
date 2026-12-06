@@ -81,6 +81,22 @@ export function parseRss(xml: string): RssItem[] {
 
   const items: RssItem[] = [];
   for (const block of blocks) {
+    // One item with an entity no decoder can turn into a character is dropped,
+    // not fatal: `decodeEntities` throws on something like `&#x110000;`, and
+    // without this the whole feed — every other item in it — was lost with it.
+    // The listing scraper already guards its own cards the same way.
+    try {
+      const item = parseRssItem(block);
+      if (item) items.push(item);
+    } catch {
+      continue;
+    }
+  }
+  return items;
+}
+
+function parseRssItem(block: string): RssItem | null {
+  {
     const title = decodeEntities(firstTag(block, 'title'));
     const link = decodeEntities(
       firstTag(block, 'link') || (/<link[^>]*href="([^"]+)"/i.exec(block)?.[1] ?? ''),
@@ -91,17 +107,16 @@ export function parseRss(xml: string): RssItem[] {
     const rawDate = firstTag(block, 'pubDate', 'published', 'updated');
     const parsedDate = rawDate ? new Date(rawDate) : null;
 
-    if (!title || !link) continue;
-    items.push({
+    if (!title || !link) return null;
+    return {
       title: title.slice(0, 190),
       link,
       summary: summary || title,
       imageUrl: absoluteImage(firstImage(block)),
       publishedAt:
         parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : null,
-    });
+    };
   }
-  return items;
 }
 
 /**
