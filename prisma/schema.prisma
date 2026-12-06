@@ -952,7 +952,7 @@ model Notification {
   userId String @db.Uuid
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  /// `call_request | order | question | diagnosis`
+  /// `call_request | order | question | diagnosis | auction`
   kind    String @db.VarChar(30)
   titleBn String @db.VarChar(180)
   bodyBn  String @db.Text

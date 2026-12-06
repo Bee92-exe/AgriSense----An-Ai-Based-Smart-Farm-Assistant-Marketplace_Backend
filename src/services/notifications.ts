@@ -18,6 +18,8 @@ export const NOTIFICATION_KINDS = [
   'order',
   'question',
   'diagnosis',
+  /// Produce auction: a lot sold, a lot expired, or a bid was overtaken.
+  'auction',
 ] as const;
 
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];

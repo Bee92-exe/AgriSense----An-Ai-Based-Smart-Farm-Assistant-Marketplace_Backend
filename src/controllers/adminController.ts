@@ -384,6 +384,85 @@ export const listOrders = async (_req: AuthRequest, res: Response): Promise<void
 
 
 /**
+ * GET /api/admin/auction — the produce auction as the platform sees it.
+ *
+ * The panel showed shop orders and product listings but nothing about the
+ * auction, which is where a farmer's harvest actually turns into money: an
+ * admin could not tell whether the market was working, or see a lot that had
+ * been sitting unsold for three days.
+ *
+ * Read-only, like the order feed beside it. Settlement, bidding and withdrawal
+ * belong to the farmer, the vendor and the clock; the one write an admin has
+ * (`adminRemoveLot`) stays on its own route.
+ */
+export const listAuction = async (_req: AuthRequest, res: Response): Promise<void> => {
+  const now = new Date();
+  // Dhaka midnight as an instant: shift the clock forward by the offset, cut it
+  // to midnight, then shift back. Subtracting first and adding afterwards — the
+  // order this had — truncates the wrong instant, so at 08:00Z it produced 06:00Z
+  // (noon in Dhaka) and everything sold before noon fell out of "today".
+  const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+  const dhakaClock = new Date(now.getTime() + DHAKA_OFFSET_MS);
+  dhakaClock.setUTCHours(0, 0, 0, 0);
+  const dayStart = new Date(dhakaClock.getTime() - DHAKA_OFFSET_MS);
+
+  const [live, soldToday, gmv, recentSales, stalled] = await Promise.all([
+    prisma.cropLot.count({ where: { status: 'ACTIVE', expiresAt: { gt: now } } }),
+    prisma.cropSale.count({ where: { createdAt: { gte: dayStart } } }),
+    prisma.cropSale.aggregate({ _sum: { total: true, quantityKg: true }, _count: { _all: true } }),
+    prisma.cropSale.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      include: {
+        lot: { select: { title: true, district: true } },
+        farmer: { include: { user: { select: { name: true } } } },
+        vendor: { include: { user: { select: { name: true } } } },
+      },
+    }),
+    // A lot with no bid that is close to its three days is the one an admin may
+    // want to look at before it disappears on its own.
+    prisma.cropLot.findMany({
+      where: { status: 'ACTIVE', currentBidderId: null, expiresAt: { gt: now } },
+      orderBy: { expiresAt: 'asc' },
+      take: 10,
+      include: {
+        farmer: { include: { user: { select: { name: true } } } },
+      },
+    }),
+  ]);
+
+  res.status(200).json({
+    success: true,
+    auction: {
+      live_lots: live,
+      sold_today: soldToday,
+      total_sales: gmv._count._all,
+      total_value: Math.round(gmv._sum.total ?? 0),
+      total_maund: Math.round(((gmv._sum.quantityKg ?? 0) / 40) * 10) / 10,
+    },
+    recent_sales: recentSales.map((sale) => ({
+      id: sale.id,
+      title: sale.lot.title,
+      district: sale.lot.district,
+      farmer_name: sale.farmer.user.name,
+      buyer_name: sale.vendor.user.name,
+      total: Math.round(sale.total),
+      rate_per_maund: Math.round(sale.ratePerMaund),
+      quantity_maund: Math.round((sale.quantityKg / 40) * 10) / 10,
+      at: sale.createdAt.toISOString(),
+    })),
+    awaiting_bids: stalled.map((lot) => ({
+      id: lot.id,
+      title: lot.title,
+      district: lot.district,
+      farmer_name: lot.farmer.user.name,
+      asking_price_per_maund: Math.round(lot.askingPricePerMaund),
+      expires_at: lot.expiresAt.toISOString(),
+    })),
+  });
+};
+
+/**
  * Issues a one-time temporary password for an account.
  *
  * Only the hash is stored: the plaintext is returned exactly once so the admin

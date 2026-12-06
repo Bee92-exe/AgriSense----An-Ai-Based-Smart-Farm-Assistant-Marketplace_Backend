@@ -4,8 +4,10 @@ import {
   adminRemoveLot,
   createLot,
   getAuction,
+  getAuctionHistory,
   getMyLots,
   getSales,
+  getSalesSummary,
   placeBid,
   updateLot,
   uploadLotImage,
@@ -30,7 +32,12 @@ const photoUpload = multer({
 });
 
 router.get('/auction', getAuction);
+// Ahead of nothing in particular, but it must be declared: `/auction` would
+// otherwise swallow the suffix if a parameterised route were ever added.
+router.get('/auction/history', getAuctionHistory);
 router.get('/sales', getSales);
+// Both roles: a farmer's earnings and a shop's auction spend are the same sum.
+router.get('/summary', getSalesSummary);
 
 router.get('/lots', requireRole('FARMER'), getMyLots);
 router.post('/lots', requireRole('FARMER'), createLot);

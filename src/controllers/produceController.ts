@@ -6,18 +6,28 @@ import { env } from '../config/env';
 import {
   MAUND_KG,
   type AuctionWindow,
+  RECENT_SALE_MS,
   auctionWindowForWire,
   closeAfterBid,
+  dhakaClock,
   expiryFor,
   roundRate,
   sessionAt,
 } from '../lib/auction';
 import { avatarPublicUrl, deleteAvatarImage, uploadPublicImage } from '../services/storageService';
 import { ensureBiddable } from '../services/produceAuction';
+import { notify } from '../services/notifications';
 
 /// One page of lots. The feed used to stop at this number with no indication
 /// that more existed.
 const LOTS_PER_PAGE = 100;
+
+/// Sold lots stay in the live grid for a day, newest first. The cap keeps a
+/// busy market from pushing the lots that are still open off the first page.
+const RECENT_SOLD_LIMIT = 40;
+
+/// One page of the closed-lot archive.
+const HISTORY_PER_PAGE = 50;
 
 /**
  * The produce market: farmers sell their harvest, vendors bid for it.
@@ -36,9 +46,9 @@ const MIN_RATE = 50;
 const MAX_RATE = 500_000;
 
 /**
- * The session in progress. Outside 06:00–24:00 that is a closed window, unless a
- * developer has forced the auction open on a non-production build to try the
- * bidding path at night.
+ * The session in progress. Outside the six daily windows that is a closed
+ * window, unless a developer has forced the auction open on a non-production
+ * build to try the bidding path between them.
  */
 function windowAt(now: Date): AuctionWindow {
   const window = sessionAt(now);
@@ -48,7 +58,7 @@ function windowAt(now: Date): AuctionWindow {
   return {
     open: true,
     startsAt: now,
-    endsAt: new Date(now.getTime() + 3 * 60 * 60 * 1000),
+    endsAt: new Date(now.getTime() + 60 * 60 * 1000),
     nextOpenAt: null,
   };
 }
@@ -67,6 +77,9 @@ function round2(value: number): number {
 }
 
 type LotRow = Awaited<ReturnType<typeof findLot>>;
+
+/// One Dhaka day of settlements, as `getSalesSummary`'s SQL returns it.
+type DayTotalRow = { day: string; total: number; kg: number; count: number };
 
 function findLot(id: string) {
   return prisma.cropLot.findUnique({
@@ -108,7 +121,10 @@ function lotWire(lot: NonNullable<LotRow>, viewer: { farmerId: string | null; ve
     winning: viewer.vendorId != null && lot.currentBidderId === viewer.vendorId,
     sold_price_per_maund: lot.soldPricePerMaund == null ? null : roundRate(lot.soldPricePerMaund),
     sold_at: lot.soldAt ? lot.soldAt.toISOString() : null,
-    buyer_name: lot.sale?.vendor.user.name ?? null,
+    // Which shop won is between the farmer and that shop. A sold lot now sits
+    // in the public grid for a day, so leaving this ungated published every
+    // winning bidder to their competitors.
+    buyer_name: shareContact ? lot.sale!.vendor.user.name : null,
     farmer_phone: shareContact ? lot.farmer.user.mobileNumber : null,
     buyer_phone: shareContact ? lot.sale!.vendor.user.mobileNumber : null,
   };
@@ -123,7 +139,7 @@ async function viewerProfiles(req: AuthRequest): Promise<{ farmerId: string | nu
   return { farmerId: farmer?.id ?? null, vendorId: vendor?.id ?? null };
 }
 
-/** GET /api/produce/auction — the session and every lot still in it. */
+/** GET /api/produce/auction — the session, the open lots, then the day's sales. */
 export async function getAuction(req: AuthRequest, res: Response): Promise<void> {
   const now = new Date();
   const window = windowAt(now);
@@ -148,10 +164,87 @@ export async function getAuction(req: AuthRequest, res: Response): Promise<void>
   const hasMore = rows.length > LOTS_PER_PAGE;
   const lots = hasMore ? rows.slice(0, LOTS_PER_PAGE) : rows;
 
+  // A lot that just sold is news, not clutter: it keeps its card at the bottom
+  // of the grid for a day, showing the closing price instead of a bid button,
+  // and only then becomes history. Read on the first page only — the client
+  // pages the open lots, and repeating the sales on every page would duplicate
+  // them.
+  const sold =
+    page === 1
+      ? await prisma.cropLot.findMany({
+          where: { status: 'SOLD', soldAt: { gte: new Date(now.getTime() - RECENT_SALE_MS) } },
+          orderBy: { soldAt: 'desc' },
+          take: RECENT_SOLD_LIMIT,
+          include: {
+            farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+            _count: { select: { bids: true } },
+            sale: {
+              include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } },
+            },
+          },
+        })
+      : [];
+
   res.json({
     success: true,
     server_time: now.toISOString(),
     auction: auctionWindowForWire(window),
+    page,
+    has_more: hasMore,
+    // Open lots first, then the last day's sales underneath them. A lot can
+    // settle between the two reads — it is in `lots` as `ACTIVE` and in `sold`
+    // as `SOLD` — and the same card twice would give the grid a duplicate key.
+    lots: [
+      ...lots,
+      ...sold.filter((lot) => !lots.some((open) => open.id === lot.id)),
+    ].map((lot) => lotWire(lot, viewer)),
+  });
+}
+
+/**
+ * GET /api/produce/auction/history — lots that have left the live grid.
+ *
+ * Everything closed more than a day ago, plus every lot that expired or was
+ * withdrawn (those never reach the live grid at all). Newest close first, so
+ * the page opens on the most recent trade.
+ */
+export async function getAuctionHistory(req: AuthRequest, res: Response): Promise<void> {
+  const now = new Date();
+  const viewer = await viewerProfiles(req);
+  // `Number('1.5')` is not a page and `Number('Infinity')` is not a skip; both
+  // reached Prisma before. Whole, positive, and bounded.
+  const requested = Number(req.query.page ?? 1);
+  const page =
+    Number.isInteger(requested) && requested > 0 ? Math.min(requested, 10_000) : 1;
+  const cutoff = new Date(now.getTime() - RECENT_SALE_MS);
+
+  const rows = await prisma.cropLot.findMany({
+    where: {
+      OR: [
+        { status: 'EXPIRED' },
+        { status: 'WITHDRAWN' },
+        { status: 'SOLD', soldAt: { lte: cutoff } },
+      ],
+    },
+    // `soldAt` is null for expired and withdrawn lots, which sorts them last
+    // rather than letting a null lead the list.
+    orderBy: [
+      { soldAt: { sort: 'desc', nulls: 'last' } },
+      { expiresAt: 'desc' },
+    ],
+    include: {
+      farmer: { include: { user: { select: { name: true, mobileNumber: true } } } },
+      _count: { select: { bids: true } },
+      sale: { include: { vendor: { include: { user: { select: { name: true, mobileNumber: true } } } } } },
+    },
+    skip: (page - 1) * HISTORY_PER_PAGE,
+    take: HISTORY_PER_PAGE + 1,
+  });
+  const hasMore = rows.length > HISTORY_PER_PAGE;
+  const lots = hasMore ? rows.slice(0, HISTORY_PER_PAGE) : rows;
+
+  res.json({
+    success: true,
     page,
     has_more: hasMore,
     lots: lots.map((lot) => lotWire(lot, viewer)),
@@ -434,12 +527,18 @@ export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
 
   const window = windowAt(new Date());
   if (!window.open) {
+    // The auction runs six one-hour windows a day, so "closed" no longer means
+    // "until tomorrow morning": the message names the next window instead of
+    // guessing at 06:00.
+    const reopens = window.nextOpenAt ? dhakaClock(window.nextOpenAt) : '';
     throw new AppError(
       409,
       'auction_closed',
       'The auction is closed',
       { next_open_at: window.nextOpenAt?.toISOString() ?? null },
-      'নিলাম এখন বন্ধ। সকাল ৬টায় আবার শুরু হবে।',
+      reopens
+        ? `নিলাম এখন বন্ধ। পরবর্তী নিলাম শুরু হবে ${reopens}-এ।`
+        : 'নিলাম এখন বন্ধ।',
     );
   }
 
@@ -523,6 +622,30 @@ export async function placeBid(req: AuthRequest, res: Response): Promise<void> {
     );
   }
 
+  // The shop that just lost the lead is the one who needs to know: without
+  // this they only found out by reopening the auction and noticing.
+  if (lot.currentBidderId && lot.currentBidderId !== vendor.id) {
+    try {
+      const previous = await prisma.vendor.findUnique({
+        where: { id: lot.currentBidderId },
+        select: { userId: true },
+      });
+      if (previous) {
+        await notify({
+          userId: previous.userId,
+          kind: 'auction',
+          titleBn: 'আপনার দাম ছাড়িয়ে গেছে',
+          bodyBn: `${lot.title} — নতুন দাম ৳${bid}/মণ।`,
+        });
+      }
+    } catch (error) {
+      console.error(
+        '[auction] outbid notification failed:',
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
   res.status(201).json({
     success: true,
     messageBn: 'আপনার দাম এখন সবার উপরে।',
@@ -569,6 +692,84 @@ export async function getSales(req: AuthRequest, res: Response): Promise<void> {
       vendor_phone: sale.vendor.user.mobileNumber,
       i_am: isFarmer ? 'farmer' : 'vendor',
     })),
+  });
+}
+
+/**
+ * GET /api/produce/summary — what the auction has been worth to this account.
+ *
+ * The dashboard's "your field at a glance" needs totals over all time and a
+ * per-day series, and neither can be read off the hundred most recent sales the
+ * list endpoint returns. Both are aggregated in the database so the answer does
+ * not silently change when an account passes that hundredth row.
+ *
+ * Days are Dhaka days. The columns are `timestamp without time zone` holding
+ * UTC wall time, so the offset is added before truncating rather than assumed.
+ */
+export async function getSalesSummary(req: AuthRequest, res: Response): Promise<void> {
+  const userId = req.user!.id;
+  const isFarmer = req.user!.role === 'FARMER';
+  const scope = isFarmer ? { farmer: { userId } } : { vendor: { userId } };
+
+  // The raw day query filters on the profile id, not the user id, so the join
+  // stays out of the SQL. `userId` is unique on both tables, so this is one
+  // indexed lookup and at most one row.
+  const profileId = isFarmer
+    ? (await prisma.farmer.findUnique({ where: { userId }, select: { id: true } }))?.id
+    : (await prisma.vendor.findUnique({ where: { userId }, select: { id: true } }))?.id;
+
+  const [totals, perDay, liveLots] = await Promise.all([
+    prisma.cropSale.aggregate({
+      where: scope,
+      _sum: { total: true, quantityKg: true },
+      _count: { _all: true },
+    }),
+    profileId
+      ? isFarmer
+        ? prisma.$queryRaw<DayTotalRow[]>`
+            SELECT to_char(date_trunc('day', s."createdAt" + interval '6 hours'), 'YYYY-MM-DD') AS day,
+                   SUM(s.total)::float AS total,
+                   SUM(s."quantityKg")::float AS kg,
+                   COUNT(*)::int AS count
+              FROM "CropSale" s
+             WHERE s."farmerId" = ${profileId}::uuid
+             GROUP BY 1
+             ORDER BY 1`
+        : prisma.$queryRaw<DayTotalRow[]>`
+            SELECT to_char(date_trunc('day', s."createdAt" + interval '6 hours'), 'YYYY-MM-DD') AS day,
+                   SUM(s.total)::float AS total,
+                   SUM(s."quantityKg")::float AS kg,
+                   COUNT(*)::int AS count
+              FROM "CropSale" s
+             WHERE s."vendorId" = ${profileId}::uuid
+             GROUP BY 1
+             ORDER BY 1`
+      : Promise.resolve<DayTotalRow[]>([]),
+    // How much is still on the block: the number a farmer wants next to what
+    // they have already earned. A shop has nothing on the block to sell.
+    isFarmer
+      ? prisma.cropLot.count({
+          where: { farmer: { userId }, status: 'ACTIVE', expiresAt: { gt: new Date() } },
+        })
+      : Promise.resolve(0),
+  ]);
+
+  res.json({
+    success: true,
+    summary: {
+      // `total` is money the farmer earned or the shop spent; the client labels
+      // it by role rather than the server guessing at a noun.
+      total: Math.round(totals._sum.total ?? 0),
+      quantity_maund: round2((totals._sum.quantityKg ?? 0) / MAUND_KG),
+      sales_count: totals._count._all,
+      live_lots: liveLots,
+      by_day: perDay.map((row) => ({
+        day: row.day,
+        total: Math.round(row.total),
+        quantity_maund: round2(row.kg / MAUND_KG),
+        count: row.count,
+      })),
+    },
   });
 }
 

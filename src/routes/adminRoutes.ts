@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   getSchedule,
   getSettings,
+  listAuction,
   listContent,
   listLogs,
   listOrders,
@@ -57,6 +58,7 @@ router.post(
 );
 router.get('/logs', listLogs);
 router.get('/orders', listOrders);
+router.get('/auction', listAuction);
 router.get('/products', listProducts);
 router.patch('/products/:id/hidden', setProductHidden);
 

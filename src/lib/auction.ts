@@ -25,26 +25,39 @@ export const BID_WINDOW_MS = 60 * 1000;
 
 const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
 
-/** Auctions open at 06:00 and the last session ends at midnight. */
-const FIRST_SESSION_HOUR = 6;
-const LAST_END_HOUR = 24;
-const SESSION_HOURS = 3;
+/**
+ * The auction opens for one hour at the start of every three-hour block:
+ * 06:00–07:00, 09:00–10:00, … 21:00–22:00. The other two hours of each block
+ * are closed, and so is the whole night from 22:00 to 06:00.
+ *
+ * The closed stretches are not dead time: a lot listed in one still joins the
+ * next window, and settlement keeps running because a bid window that expires
+ * while the auction is shut must still be paid for.
+ */
+const FIRST_WINDOW_HOUR = 6;
+const LAST_WINDOW_HOUR = 21;
+const BLOCK_HOURS = 3;
+const WINDOW_HOURS = 1;
+
+/** How long a sold lot stays in the live grid before it becomes history. */
+export const RECENT_SALE_MS = 24 * 60 * 60 * 1000;
 
 export interface AuctionWindow {
   /** True while vendors may bid. */
   open: boolean;
-  /** Start and end of the session in progress, null while closed. */
+  /** Start and end of the window in progress, null while closed. */
   startsAt: Date | null;
   endsAt: Date | null;
-  /** When bidding next opens, null while a session is running. */
+  /** When bidding next opens, null while a window is running. */
   nextOpenAt: Date | null;
 }
 
 /**
- * The session covering `now`, in Asia/Dhaka (UTC+6, no daylight saving).
+ * The window covering `now`, in Asia/Dhaka (UTC+6, no daylight saving).
  *
- * Sessions are 06:00–09:00, 09:00–12:00, … 21:00–24:00. Between midnight and
- * 06:00 there is no session: lots listed then simply join the 06:00 one.
+ * Six one-hour windows a day, one at the top of every third hour. Between
+ * 22:00 and 06:00 nothing is open, and the same is true of the two hours
+ * between windows — a lot listed then simply waits for the next one.
  */
 export function sessionAt(now: Date): AuctionWindow {
   const local = new Date(now.getTime() + DHAKA_OFFSET_MS);
@@ -53,17 +66,47 @@ export function sessionAt(now: Date): AuctionWindow {
   const day = local.getUTCDate();
   const hour = local.getUTCHours();
 
-  /** A Dhaka wall-clock time as the instant it names. */
-  const at = (hourOfDay: number): Date =>
-    new Date(Date.UTC(year, month, day, hourOfDay, 0, 0, 0) - DHAKA_OFFSET_MS);
+  /**
+   * A Dhaka wall-clock time as the instant it names. `dayOffset` rolls over
+   * month and year ends through `Date.UTC`, which is why the next window after
+   * the last one can be expressed as "06:00 tomorrow" without arithmetic.
+   */
+  const at = (hourOfDay: number, dayOffset = 0): Date =>
+    new Date(Date.UTC(year, month, day + dayOffset, hourOfDay, 0, 0, 0) - DHAKA_OFFSET_MS);
 
-  if (hour < FIRST_SESSION_HOUR) {
-    return { open: false, startsAt: null, endsAt: null, nextOpenAt: at(FIRST_SESSION_HOUR) };
+  const closed = (nextOpenAt: Date): AuctionWindow => ({
+    open: false,
+    startsAt: null,
+    endsAt: null,
+    nextOpenAt,
+  });
+
+  // Before the first window, or after the last one has closed for the night.
+  if (hour < FIRST_WINDOW_HOUR) return closed(at(FIRST_WINDOW_HOUR));
+  if (hour > LAST_WINDOW_HOUR) return closed(at(FIRST_WINDOW_HOUR, 1));
+
+  // The block this instant falls in, and the hour it opened at.
+  const startHour =
+    FIRST_WINDOW_HOUR + Math.floor((hour - FIRST_WINDOW_HOUR) / BLOCK_HOURS) * BLOCK_HOURS;
+  const startsAt = at(startHour);
+  const endsAt = at(startHour + WINDOW_HOURS);
+
+  if (now.getTime() < endsAt.getTime()) {
+    return { open: true, startsAt, endsAt, nextOpenAt: null };
   }
 
-  const startHour = FIRST_SESSION_HOUR + Math.floor((hour - FIRST_SESSION_HOUR) / SESSION_HOURS) * SESSION_HOURS;
-  const endHour = Math.min(startHour + SESSION_HOURS, LAST_END_HOUR);
-  return { open: true, startsAt: at(startHour), endsAt: at(endHour), nextOpenAt: null };
+  // The window has closed; the next one is the following block, or tomorrow
+  // morning when this was the 21:00 block.
+  const nextHour = startHour + BLOCK_HOURS;
+  return closed(nextHour >= 24 ? at(FIRST_WINDOW_HOUR, 1) : at(nextHour));
+}
+
+/** `07:00` for a Dhaka wall-clock instant, for operator-facing messages. */
+export function dhakaClock(at: Date): string {
+  const local = new Date(at.getTime() + DHAKA_OFFSET_MS);
+  const hours = String(local.getUTCHours()).padStart(2, '0');
+  const minutes = String(local.getUTCMinutes()).padStart(2, '0');
+  return `${hours}:${minutes}`;
 }
 
 export interface AuctionWire {

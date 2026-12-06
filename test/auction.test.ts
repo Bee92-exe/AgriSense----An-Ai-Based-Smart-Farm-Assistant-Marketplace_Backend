@@ -5,6 +5,7 @@ import {
   MAUND_KG,
   auctionWindowForWire,
   closeAfterBid,
+  dhakaClock,
   expiryFor,
   maundsFromKg,
   roundRate,
@@ -27,28 +28,62 @@ describe('sessionAt', () => {
     const opening = sessionAt(utc('2026-12-05T00:00:00Z'));
     expect(opening.open).toBe(true);
     expect(opening.startsAt?.toISOString()).toBe('2026-12-05T00:00:00.000Z');
-    expect(opening.endsAt?.toISOString()).toBe('2026-12-05T03:00:00.000Z');
+    // One hour, not three: 07:00 Dhaka.
+    expect(opening.endsAt?.toISOString()).toBe('2026-12-05T01:00:00.000Z');
   });
 
-  it('runs three-hour sessions through the day', () => {
-    const nine = sessionAt(utc('2026-12-05T03:00:00Z')); // 09:00 Dhaka
-    expect(nine.startsAt?.toISOString()).toBe('2026-12-05T03:00:00.000Z');
-    expect(nine.endsAt?.toISOString()).toBe('2026-12-05T06:00:00.000Z');
+  it('shuts for the two hours between windows', () => {
+    const justClosed = sessionAt(utc('2026-12-05T01:00:00Z')); // 07:00 Dhaka
+    expect(justClosed.open).toBe(false);
+    expect(justClosed.startsAt).toBeNull();
+    expect(justClosed.endsAt).toBeNull();
+    expect(justClosed.nextOpenAt?.toISOString()).toBe('2026-12-05T03:00:00.000Z'); // 09:00
 
-    const noon = sessionAt(utc('2026-12-05T05:59:00Z')); // 11:59 Dhaka
-    expect(noon.startsAt?.toISOString()).toBe('2026-12-05T03:00:00.000Z');
-    expect(noon.endsAt?.toISOString()).toBe('2026-12-05T06:00:00.000Z');
+    const midBreak = sessionAt(utc('2026-12-05T02:30:00Z')); // 08:30 Dhaka
+    expect(midBreak.open).toBe(false);
+    expect(midBreak.nextOpenAt?.toISOString()).toBe('2026-12-05T03:00:00.000Z');
   });
 
-  it('closes the last session at Dhaka midnight', () => {
-    const late = sessionAt(utc('2026-12-05T17:30:00Z')); // 23:30 Dhaka
-    expect(late.open).toBe(true);
-    expect(late.startsAt?.toISOString()).toBe('2026-12-05T15:00:00.000Z'); // 21:00 Dhaka
-    expect(late.endsAt?.toISOString()).toBe('2026-12-05T18:00:00.000Z'); // 00:00 Dhaka, next day
+  it('opens the first hour of every three-hour block', () => {
+    // Dhaka hours 06, 09, 12, 15, 18, 21 each open for exactly one hour.
+    const starts = [0, 3, 6, 9, 12, 15];
+    for (const offset of starts) {
+      const startIso = `2026-12-05T${String(offset).padStart(2, '0')}:00:00.000Z`;
+      const endIso = `2026-12-05T${String(offset + 1).padStart(2, '0')}:00:00.000Z`;
 
-    const midnight = sessionAt(utc('2026-12-05T18:00:00Z'));
-    expect(midnight.open).toBe(false);
-    expect(midnight.nextOpenAt?.toISOString()).toBe('2026-12-06T00:00:00.000Z');
+      const atStart = sessionAt(utc(startIso));
+      expect(atStart.open, `open at ${startIso}`).toBe(true);
+      expect(atStart.startsAt?.toISOString()).toBe(startIso);
+      expect(atStart.endsAt?.toISOString()).toBe(endIso);
+
+      // One minute before the window ends it is still open; one minute after,
+      // it is not.
+      const lastMinute = new Date(utc(endIso).getTime() - 60_000);
+      expect(sessionAt(lastMinute).open, `open just before ${endIso}`).toBe(true);
+      expect(sessionAt(utc(endIso)).open, `closed at ${endIso}`).toBe(false);
+    }
+  });
+
+  it('closes for the night after the 21:00 window', () => {
+    const evening = sessionAt(utc('2026-12-05T15:30:00Z')); // 21:30 Dhaka
+    expect(evening.open).toBe(true);
+    expect(evening.startsAt?.toISOString()).toBe('2026-12-05T15:00:00.000Z'); // 21:00
+    expect(evening.endsAt?.toISOString()).toBe('2026-12-05T16:00:00.000Z'); // 22:00
+
+    const night = sessionAt(utc('2026-12-05T16:00:00Z')); // 22:00 Dhaka
+    expect(night.open).toBe(false);
+    expect(night.nextOpenAt?.toISOString()).toBe('2026-12-06T00:00:00.000Z'); // 06:00 next day
+
+    const lateNight = sessionAt(utc('2026-12-05T18:00:00Z')); // 00:00 Dhaka
+    expect(lateNight.open).toBe(false);
+    expect(lateNight.nextOpenAt?.toISOString()).toBe('2026-12-06T00:00:00.000Z');
+  });
+
+  it('rolls the next window over a month end', () => {
+    // 23:30 Dhaka on 31 December is 17:30Z on the 31st.
+    const endOfMonth = sessionAt(utc('2026-12-31T17:30:00Z'));
+    expect(endOfMonth.open).toBe(false);
+    expect(endOfMonth.nextOpenAt?.toISOString()).toBe('2027-01-01T00:00:00.000Z');
   });
 
   it('serves the window as ISO strings the app can count down', () => {
@@ -56,9 +91,18 @@ describe('sessionAt', () => {
     expect(wire).toEqual({
       open: true,
       starts_at: '2026-12-05T00:00:00.000Z',
-      ends_at: '2026-12-05T03:00:00.000Z',
+      ends_at: '2026-12-05T01:00:00.000Z',
       next_open_at: null,
     });
+  });
+});
+
+describe('dhakaClock', () => {
+  it('names a wall-clock time in Dhaka, not UTC', () => {
+    // 03:00Z is 09:00 in Dhaka, which is what the closed-auction message says.
+    expect(dhakaClock(utc('2026-12-05T03:00:00Z'))).toBe('09:00');
+    expect(dhakaClock(utc('2026-12-05T15:00:00Z'))).toBe('21:00');
+    expect(dhakaClock(utc('2026-12-05T00:05:00Z'))).toBe('06:05');
   });
 });
 
