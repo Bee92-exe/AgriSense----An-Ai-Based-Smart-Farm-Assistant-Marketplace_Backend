@@ -484,6 +484,19 @@ function asPcm(buffer: Buffer): Pcm {
 /** Wraps PCM pieces in one 44-byte RIFF header. */
 function buildWav(clips: Pcm[]): Buffer {
   const first = clips[0]!;
+  // One header describes every clip, so they have to agree with it. A chunk that
+  // came back at another rate or width would play at the wrong speed for its
+  // whole length, which sounds like a fault in the phone rather than in the clip.
+  const mismatched = clips.some(
+    (clip) =>
+      clip.sampleRate !== first.sampleRate ||
+      clip.channels !== first.channels ||
+      clip.bits !== first.bits,
+  );
+  if (mismatched) {
+    throw unavailable('Gemini returned clips in different audio formats');
+  }
+
   const data = Buffer.concat(clips.map((clip) => clip.data));
   const blockAlign = first.channels * (first.bits / 8);
   const header = Buffer.alloc(44);
