@@ -342,7 +342,10 @@ export function speechText(raw: string): string {
   text = text.replace(/```[\s\S]*?```/g, ' '); // fenced code blocks
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, ' '); // images
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'); // links keep their label
-  text = text.replace(/<[^>]+>/g, ' '); // inline HTML
+  // Only something that looks like a tag. `<[^>]+>` also swallowed a comparison
+  // — "pH < 6 > 25" lost its operator and both numbers' relation — and a
+  // treatment answer is exactly where those appear.
+  text = text.replace(/<\/?[a-zA-Z][^>]*>/g, ' '); // inline HTML
   text = text.replace(/https?:\/\/\S+/g, ' ');
   text = text.replace(/[*_`~#>|]+/g, ' ');
   text = text.replace(/^[\s]*[-•]\s+/gm, ' '); // list bullets
@@ -545,7 +548,9 @@ async function attemptSynthesis(
     return { ok: false, status: response.status, detail: detail.slice(0, 300) };
   }
 
-  const payload = (await response.json()) as {
+  // A 200 whose body is cut short throws here; without this it escaped as an
+  // unhandled parse error instead of a failed attempt the caller can move past.
+  const payload = (await response.json().catch(() => null)) as {
     candidates?: Array<{
       content?: {
         parts?: Array<{
@@ -588,25 +593,28 @@ async function synthesizeChunk(text: string, voice: string): Promise<Buffer> {
   let last = 'no attempt was made';
   for (const key of keys) {
     let keyExhausted = false;
+    let quotaHit = false;
     for (const model of TTS_MODELS) {
       const attempt = await attemptSynthesis(text, voice, model, key);
       if (attempt.ok) return attempt.audio;
       last = `${model} -> ${attempt.status} ${attempt.detail}`;
-      if (attempt.status === 429 || attempt.status === 403) {
+
+      // A rejected key is done for every model. A rate-limited model is not: the
+      // limits are per model, so the next one may still have room.
+      if (attempt.status === 403) {
         keyExhausted = true;
         break;
       }
-      // 422 with no audio means the model had nothing to say for this text.
-      if (attempt.status === 422 && attempt.detail === 'no audio in response') {
-        throw new AppError(
-          422,
-          'tts_empty',
-          'This text could not be read aloud',
-          undefined,
-          'এই লেখাটি পড়ে শোনানো যাচ্ছে না।',
-        );
+      if (attempt.status === 429) {
+        quotaHit = true;
+        continue;
       }
+      // Anything else — an empty reply included — is about this model and this
+      // text, so the next model gets a turn. Throwing here skipped the rest of
+      // the list and answered 422, which the app does not treat as "fall back to
+      // the device voice".
     }
+    if (quotaHit) keyExhausted = true;
     if (!keyExhausted) break;
     console.warn('[TTS] key out of quota, trying the next one');
   }
@@ -700,7 +708,9 @@ export async function synthesizeSpeech(
   for (const chunk of chunkText(clean)) {
     pieces.push(asPcm(await synthesizeChunk(chunk, voice.name)));
   }
-  if (pieces.every((piece) => piece.data.length === 0)) {
+  // Any silent chunk, not just all of them: a clip missing its second half was
+  // cached and served as a complete answer.
+  if (pieces.some((piece) => piece.data.length === 0)) {
     throw unavailable('Gemini returned audio with no samples');
   }
 

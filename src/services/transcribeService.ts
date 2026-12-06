@@ -56,8 +56,13 @@ export interface TranscribeResult {
 /// Voice commands may spend a key of their own, so a busy read-aloud feature
 /// cannot use up the transcription quota. Empty reuses GEMINI_API_KEY.
 function getGeminiKey(): string {
-  const dedicated = (env.GEMINI_STT_API_KEY ?? '').trim();
-  if (dedicated) return dedicated.replace(/^["']|["']$/g, '');
+  // Stripped before the emptiness test: a value of `""` — two quote characters,
+  // which is what a `.env` line ends up as — is truthy, and the stripped empty
+  // string then went out as the key and every transcription failed auth.
+  const dedicated = (env.GEMINI_STT_API_KEY ?? '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
+  if (dedicated) return dedicated;
   return ((env.GEMINI_API_KEY as string | undefined) ?? process.env.GEMINI_API_KEY ?? '')
     .trim()
     .replace(/^["']|["']$/g, '');
