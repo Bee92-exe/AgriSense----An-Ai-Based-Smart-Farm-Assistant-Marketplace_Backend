@@ -56,6 +56,9 @@ export interface RecommendInput {
 export interface AdvicePick {
   rank: number;
   crop_key: string;
+  /// The three values an installed client understands. Absent for corpus-only
+  /// crops; the new client reads crop_key and ignores this field.
+  crop?: string;
   name_bn: string;
   name_en: string;
   image_url: string;
@@ -137,9 +140,19 @@ export async function retrieveCandidates(
 function buildPrompt(input: RecommendInput, rows: CandidateRow[]): string {
   const candidates = rows
     .map((row, index) => {
+      // The soil note is deliberately absent from the embedding (it is the
+      // same sentence for every crop in a pair), but the generator still needs
+      // it: a monsoon tomato that needs shelter is a different recommendation
+      // from a winter one. The description carries the same kind of condition.
+      // The soil note is the last sentence in the stored chunk, so read to the
+      // end rather than stopping at its full stop: the generator should see
+      // the whole note, exactly as it is stored.
+      const soilNote = /মাটি:\s*(.+)$/.exec(row.content)?.[1]?.trim() ?? '';
       const facts = [
         `নাম: ${row.name_bn} (${row.name_en})`,
         `ফসল কোড: ${row.crop_key}`,
+        `বিবরণ: ${row.description_bn}`,
+        soilNote ? `মাটির অবস্থা: ${soilNote}` : '',
         `বপন: ${metaString(row.metadata, 'sowing_bn')}`,
         `কর্তন: ${metaString(row.metadata, 'harvest_bn')}`,
         `সময়কাল: ${metaString(row.metadata, 'duration_bn')}`,
@@ -229,6 +242,10 @@ export function readPicks(raw: string, allowed: Set<string>): RawPick[] {
   }
   return picks;
 }
+
+/// The wire values the pre-corpus app can render a calendar for. Newer crops
+/// have no calendar, so inventing one of these values for them would be a lie.
+const LEGACY_CROPS = new Set(['rice', 'potato', 'tomato']);
 
 /** One Bangla sentence for "the advice service is down", used by both halves. */
 const UNAVAILABLE_BN = 'পরামর্শ সেবা এখন সাড়া দিচ্ছে না। কিছুক্ষণ পর আবার চেষ্টা করুন।';
@@ -326,6 +343,7 @@ export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[
     return {
       rank: index + 1,
       crop_key: row.crop_key,
+      ...(LEGACY_CROPS.has(row.crop_key) ? { crop: row.crop_key } : {}),
       name_bn: row.name_bn,
       name_en: row.name_en,
       image_url: row.image_url,

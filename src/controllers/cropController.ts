@@ -7,6 +7,7 @@ import type { AuthRequest } from '../middleware/authMiddleware';
 import {
   districtLabels,
   fetchWeather,
+  knownDistricts,
   type WeatherReportPayload,
 } from '../services/weatherService';
 import {
@@ -75,9 +76,9 @@ export const recommendCrops = async (
   const { district, soil_type: soilType, season } = req.body as Record<string, string | undefined>;
   const chosenSeason = (season ?? '').trim();
   const chosenSoil = (soilType ?? '').trim();
-  const chosenDistrict = (district ?? '').trim();
+  const suppliedDistrict = (district ?? '').trim();
 
-  if (!chosenDistrict || !chosenSoil || !chosenSeason) {
+  if (!suppliedDistrict || !chosenSoil || !chosenSeason) {
     throw new AppError(
       400,
       'validation_error',
@@ -86,6 +87,24 @@ export const recommendCrops = async (
       'জেলা, মাটির ধরন ও মৌসুম নির্বাচন করুন।',
     );
   }
+  // The district is copied into the prompt, the saved answer, and the memory
+  // of the next request. Only a real district may influence advice: free text
+  // is rejected here rather than becoming an instruction to the model.
+  const labels = districtLabels();
+  const byKey = new Map(knownDistricts().map((key, i) => [key.toLowerCase(), labels[i]]));
+  const chosenDistrict = labels.includes(suppliedDistrict)
+    ? suppliedDistrict
+    : byKey.get(suppliedDistrict.toLowerCase());
+  if (!chosenDistrict) {
+    throw new AppError(
+      400,
+      'validation_error',
+      'Unknown district',
+      [{ field: 'district', message: 'Unknown district', message_bn: 'জেলা সঠিক নয়।' }],
+      'জেলা সঠিক নয়।',
+    );
+  }
+
   if (!SEASONS.includes(chosenSeason)) {
     throw new AppError(
       400,

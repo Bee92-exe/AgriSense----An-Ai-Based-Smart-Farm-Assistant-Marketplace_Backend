@@ -103,6 +103,18 @@ describe('crop advice chunks', () => {
     }
   });
 
+  it('names the sowing and harvest window for every season it offers', () => {
+    // A crop can be listed for three seasons with one pair of dates from only
+    // two of them. The generator then quotes Boro dates to a Kharif-1 farmer.
+    const saline = dataset.crops.find((crop) => crop.crop_key === 'rice_saline')!;
+    expect(saline.sowing_bn).toContain('খরিফ-১');
+    expect(saline.sowing_bn).toContain('এপ্রিল–মে');
+    expect(saline.harvest_bn).toContain('জুলাই–আগস্ট');
+
+    const tomato = dataset.crops.find((crop) => crop.crop_key === 'tomato')!;
+    expect(tomato.harvest_bn).toContain('সেপ্টেম্বর–অক্টোবর');
+  });
+
   it('rejects a dataset whose pair is one crop short', async () => {
     const { writeFileSync, mkdtempSync } = await import('fs');
     const { tmpdir } = await import('os');

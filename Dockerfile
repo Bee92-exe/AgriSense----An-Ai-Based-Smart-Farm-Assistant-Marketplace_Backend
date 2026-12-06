@@ -24,6 +24,11 @@ COPY prisma ./prisma
 COPY prisma.config.ts ./
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
+# The provisioning image runs `npm run db:setup`, which seeds both the disease
+# corpus and the crop-advice vectors. Without these two files it stops at the
+# first seeder and the advice endpoint answers 503 on a fresh deployment.
+COPY agrisense_ai/data/agrisense_knowledge_chunks.jsonl ./agrisense_ai/data/
+COPY agrisense_ai/data/crop_advice_dataset.json ./agrisense_ai/data/
 
 # After the source copy, not before: Prisma 7 generates into src/generated, so a
 # developer's stale local output would otherwise land on top of the fresh one.
@@ -61,6 +66,9 @@ COPY prisma ./prisma
 # diagnosis. See .dockerignore for the build-time datasets kept out.
 COPY agrisense_ai/data/agrisense_knowledge_base.json ./agrisense_ai/data/
 COPY agrisense_ai/data/dialect_lexicon.json ./agrisense_ai/data/
+# The crop-advice corpus is read at request time too: without it the startup
+# check cannot warn an operator and the endpoint cannot name its own dataset.
+COPY agrisense_ai/data/crop_advice_dataset.json ./agrisense_ai/data/
 
 # Local image uploads are a development fallback; production uses Supabase.
 RUN mkdir -p uploads && chown -R node:node /app
