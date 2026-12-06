@@ -260,10 +260,17 @@ export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[
   const rows = await retrieveCandidates(input, embedding);
 
   if (rows.length < 3) {
+    // Same rule as the two Gemini failures below: the caller learns that the
+    // service cannot answer, not how many rows the corpus holds or which
+    // command seeds it. That belongs in the log, where the operator is.
+    console.warn(
+      `[advice] corpus has ${rows.length} row(s) for ${input.season} × ${input.soilType}; ` +
+        'run npm run seed:crop-advice',
+    );
     throw new AppError(
       503,
       'advice_corpus_unavailable',
-      `The crop-advice corpus has ${rows.length} row(s) for ${input.season}; run npm run seed:crop-advice`,
+      'The crop-advice corpus is not ready',
       undefined,
       'সুপারিশ তৈরির তথ্যভাণ্ডার এখনো প্রস্তুত নয়। কিছুক্ষণ পর আবার চেষ্টা করুন।',
     );

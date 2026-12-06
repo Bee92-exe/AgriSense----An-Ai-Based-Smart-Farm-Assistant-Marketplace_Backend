@@ -307,9 +307,15 @@ describe('generation', () => {
   });
 
   it('says the corpus is not ready when a season has no rows at all', async () => {
+    // The message says the service cannot answer. It must not say how many rows
+    // the corpus holds or which command seeds it — that is operator detail, and
+    // `errorHandler` returns this string to the caller verbatim.
     await expect(
       recommendCrops({ ...baseInput, season: 'শরৎ' }),
-    ).rejects.toMatchObject({ code: 'advice_corpus_unavailable' });
+    ).rejects.toMatchObject({
+      code: 'advice_corpus_unavailable',
+      message: 'The crop-advice corpus is not ready',
+    });
   });
 
   it('puts the field into the embedded question', () => {
