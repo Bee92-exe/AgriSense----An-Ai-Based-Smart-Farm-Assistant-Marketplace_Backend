@@ -1,4 +1,5 @@
 import { plainText } from './rssService';
+import { EgressBlockedError, assertPublicHttpUrl } from '../lib/egress';
 
 /**
  * A news site that publishes no feed.
@@ -278,6 +279,14 @@ export async function scrapeListings(
 
     let listingHtml = '';
     try {
+      // The listing URL is fetched by the server, so it gets the same check the
+      // feed path applies. Article links are already pinned to this host by
+      // `parseListing`, which is why only the listing itself needs it here.
+      //
+      // Skipped when a fetch is injected: that seam exists so tests can avoid
+      // the network, and a DNS lookup would put it back.
+      if (!options.fetchImpl) await assertPublicHttpUrl(listingUrl);
+
       const response = await doFetch(listingUrl, {
         headers: { Accept: 'text/html', 'User-Agent': USER_AGENT },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
