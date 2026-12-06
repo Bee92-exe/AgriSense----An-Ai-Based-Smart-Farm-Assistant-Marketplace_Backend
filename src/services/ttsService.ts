@@ -96,9 +96,18 @@ let voiceLookupBroken = false;
  */
 function ttsKeys(): string[] {
   const keys: string[] = [];
-  for (const candidate of [env.GEMINI_TTS_API_KEY, env.GEMINI_TTS_API_KEY_2, env.GEMINI_API_KEY]) {
+  for (const candidate of [env.GEMINI_TTS_API_KEY, env.GEMINI_TTS_API_KEY_2]) {
     const key = (candidate ?? '').trim();
     if (key && !keys.includes(key)) keys.push(key);
+  }
+
+  // The shared Gemini key keeps a single-key deployment reading aloud, but it is
+  // only reached when nothing dedicated is configured. Retrying it after the TTS
+  // keys return 429 spends the quota reserved for diagnosis and assistant
+  // answers, which is the whole reason the separate keys exist.
+  if (keys.length === 0) {
+    const shared = (env.GEMINI_API_KEY ?? '').trim();
+    if (shared) keys.push(shared);
   }
   return keys;
 }
@@ -135,8 +144,47 @@ const TTS_CACHE_VERSION = 'v3-gemini';
 function ttsHash(languageCode: string, voice: string, text: string, gender: VoiceGender): string {
   return crypto
     .createHash('sha256')
-    .update(`${TTS_CACHE_VERSION}\0${voice}\0${languageCode}\0${gender}\0${text}`)
+    // The model is in the hash: changing `GEMINI_TTS_MODEL` used to keep serving
+    // clips synthesised by the old one until the cache happened to evict them.
+    .update(`${TTS_CACHE_VERSION}\0${PRIMARY_TTS_MODEL}\0${voice}\0${languageCode}\0${gender}\0${text}`)
     .digest('hex');
+}
+
+/**
+ * A cached clip for this key, from memory then disk, or null.
+ *
+ * Shared by both lookups in `synthesizeSpeech`: the one made with the configured
+ * voice before the voice is resolved, and the one made afterwards.
+ */
+function readCache(hash: string, language: string): SynthesizedSpeech | null {
+  const memHit = memCache.get(hash);
+  if (memHit) {
+    return {
+      audio_base64: memHit.audio,
+      mime_type: memHit.mime,
+      voice: memHit.voice,
+      language,
+      voice_gender: memHit.gender,
+      cached: true,
+      cache_tier: 'memory',
+    };
+  }
+
+  const diskHit = readDiskCache(hash);
+  if (diskHit) {
+    remember(hash, diskHit);
+    return {
+      audio_base64: diskHit.audio,
+      mime_type: diskHit.mime,
+      voice: diskHit.voice,
+      language,
+      voice_gender: diskHit.gender,
+      cached: true,
+      cache_tier: 'disk',
+    };
+  }
+
+  return null;
 }
 
 function ensureCacheDir(): void {
@@ -303,11 +351,23 @@ export function speechText(raw: string): string {
 }
 
 /** Splits on sentence terminators (Bangla "।" included), never mid-sentence. */
+const DIGIT = /\p{Nd}/u;
+
 function sentences(text: string): string[] {
   const out: string[] = [];
   let current = '';
-  for (const char of text) {
+  const chars = [...text];
+  for (let i = 0; i < chars.length; i += 1) {
+    const char = chars[i];
     current += char;
+
+    // A period between two digits is a decimal separator, not the end of a
+    // sentence: "২.৫ মণ" split here reached the reader as "২. ৫", which is a
+    // different dose. `\p{Nd}` covers Bengali digits, which `\d` does not.
+    if (char === '.' && DIGIT.test(chars[i - 1] ?? '') && DIGIT.test(chars[i + 1] ?? '')) {
+      continue;
+    }
+
     if (char === '।' || char === '.' || char === '!' || char === '?' || char === '\n') {
       out.push(current);
       current = '';
@@ -582,6 +642,19 @@ export async function synthesizeSpeech(
   languageCode = 'bn-BD',
   voiceGender: VoiceGender = 'FEMALE',
 ): Promise<SynthesizedSpeech> {
+  // Capped before `speechText` runs. That pass scans the string repeatedly to
+  // strip markup, so a body far over the limit held the event loop before the
+  // check that rejects it. The slack allows for the markup a real answer carries.
+  if (text.length > MAX_CHARS * 4) {
+    throw new AppError(
+      400,
+      'validation_error',
+      `Text must be at most ${MAX_CHARS} characters`,
+      undefined,
+      `লেখাটি ${MAX_CHARS} অক্ষরের মধ্যে রাখুন।`,
+    );
+  }
+
   const clean = speechText(text);
   if (!clean) {
     throw new AppError(400, 'validation_error', 'Text is required', undefined, 'পড়ার জন্য লেখা দিন।');
@@ -597,39 +670,21 @@ export async function synthesizeSpeech(
   }
 
   const language = languageCode.startsWith('en') ? 'en-US' : 'bn-BD';
+
+  // The configured voice first, before `pickVoice`. That lookup needs a key and a
+  // network call, so after a restart with no connection it threw before the cache
+  // was ever consulted — a clip already on disk could not be replayed.
+  const preset = { name: FALLBACK_VOICES[voiceGender], gender: voiceGender };
+  const presetHit = readCache(ttsHash(language, preset.name, clean, preset.gender), language);
+  if (presetHit) return presetHit;
+
   // The voice is part of the key, so the cache cannot answer a male request
   // with the female clip that happened to be synthesised first.
   const voice = await pickVoice(voiceGender);
   const hash = ttsHash(language, voice.name, clean, voice.gender);
 
-  // Tier 1: in-process memory cache
-  const memHit = memCache.get(hash);
-  if (memHit) {
-    return {
-      audio_base64: memHit.audio,
-      mime_type: memHit.mime,
-      voice: memHit.voice,
-      language,
-      voice_gender: memHit.gender,
-      cached: true,
-      cache_tier: 'memory',
-    };
-  }
-
-  // Tier 2: disk cache
-  const diskHit = readDiskCache(hash);
-  if (diskHit) {
-    remember(hash, diskHit);
-    return {
-      audio_base64: diskHit.audio,
-      mime_type: diskHit.mime,
-      voice: diskHit.voice,
-      language,
-      voice_gender: diskHit.gender,
-      cached: true,
-      cache_tier: 'disk',
-    };
-  }
+  const hit = readCache(hash, language);
+  if (hit) return hit;
 
   // Tier 3: Gemini. Every chunk is synthesised in order and stitched into one
   // WAV, so the response stays a single clip for a full treatment answer.

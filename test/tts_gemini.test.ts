@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { chunkText } from '../src/services/ttsService';
+
 /**
  * The speech endpoint has one contract the app depends on: a 200 carrying
  * `audio_base64` + `mime_type`, or a 503 `tts_unavailable` that makes the app
@@ -230,5 +232,14 @@ describe('Gemini speech synthesis', () => {
     expect(text).not.toContain('#');
     expect(text).not.toContain('http');
     expect(text).toContain('সেচ');
+  });
+
+  it('keeps a decimal dose in one piece', () => {
+    // "২.৫ মণ" is two point five maunds. Splitting on the period and rejoining
+    // with a space sent the reader "২. ৫", which is a different dose.
+    const chunks = chunkText('প্রতি বিঘায় ২.৫ মণ ছিটিয়ে দিন।');
+
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).toContain('২.৫');
   });
 });
