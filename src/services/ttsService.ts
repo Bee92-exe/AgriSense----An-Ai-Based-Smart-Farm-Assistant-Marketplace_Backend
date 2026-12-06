@@ -582,7 +582,10 @@ async function attemptSynthesis(
     return { ok: false, status: response.status, detail: 'unreadable response body' };
   }
 
-  const parts = payload.candidates?.[0]?.content?.parts ?? [];
+  // A shape that is present but wrong (`"parts": {}`) is not an empty list, and
+  // iterating it throws. Anything that is not an array is treated as no parts.
+  const rawParts = payload.candidates?.[0]?.content?.parts;
+  const parts = Array.isArray(rawParts) ? rawParts : [];
   for (const part of parts) {
     const inline = part.inlineData ?? part.inline_data;
     if (inline?.data) {
