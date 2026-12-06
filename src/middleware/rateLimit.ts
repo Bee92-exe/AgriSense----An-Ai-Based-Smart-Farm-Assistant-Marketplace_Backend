@@ -79,8 +79,12 @@ export const apiLimiter = rateLimit({
   // Case-insensitive on purpose: Express matches routes case-insensitively, so
   // /api/AI/ask still reaches aiRoutes and has to be recognised here too.
   // The crop recommendation is an AI route in the same sense: it spends Gemini
-  // capacity under aiLimiter, so it is skipped here as well.
-  skip: (req) => /^\/(auth|ai|voice|crops\/recommend)(\/|$)/i.test(req.path),
+  // capacity under its own limiter, so it is skipped here as well. It is
+  // matched exactly, not as a prefix: only the POST route has a replacement
+  // limiter, so anything else under /crops/recommend must keep this ceiling
+  // instead of reaching the 404 handler unthrottled.
+  skip: (req) =>
+    /^\/(auth|ai|voice)(\/|$)/i.test(req.path) || /^\/crops\/recommend\/?$/i.test(req.path),
   message: {
     success: false,
     code: 'rate_limited',
