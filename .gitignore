@@ -33,3 +33,8 @@ src/generated/
 
 # Uploaded profile photos (development fallback storage; never part of the repo).
 avatar-uploads/
+
+# RAG-Anything Python virtualenv and generated LightRAG index storage
+rag/.venv/
+rag/storage/
+rag_storage/

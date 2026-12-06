@@ -96,6 +96,12 @@ const envSchema = z.object({
   /// What the platform keeps from each vendor sale, as a percentage. Used to
   /// derive the vendor's commission and net payout from real order subtotals.
   PLATFORM_COMMISSION_PERCENT: z.coerce.number().min(0).max(100).default(10),
+  /// Base URL of the Python RAG-Anything microservice.
+  RAG_SERVICE_URL: z.string().url().default('http://127.0.0.1:5070'),
+  /// Optional shared API key for chatbot service-to-service calls to /api/rag/query.
+  RAG_API_KEY: z.string().optional(),
+  /// Timeout in milliseconds when the Node API calls the Python RAG service.
+  RAG_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(45_000),
 }).refine((cfg) => cfg.SUPABASE_AVATAR_BUCKET !== cfg.SUPABASE_STORAGE_BUCKET, {
   // The avatar bucket is made public on first upload, so pointing both settings
   // at one bucket would publish every crop scan that shares it.
