@@ -97,7 +97,10 @@ let voiceLookupBroken = false;
 function ttsKeys(): string[] {
   const keys: string[] = [];
   for (const candidate of [env.GEMINI_TTS_API_KEY, env.GEMINI_TTS_API_KEY_2]) {
-    const key = (candidate ?? '').trim();
+    // Stripped like every other key in this codebase: a quoted value carries the
+    // quotes into the header, and the request fails auth with a key that looks
+    // configured.
+    const key = (candidate ?? '').trim().replace(/^["']|["']$/g, '');
     if (key && !keys.includes(key)) keys.push(key);
   }
 
@@ -106,7 +109,7 @@ function ttsKeys(): string[] {
   // keys return 429 spends the quota reserved for diagnosis and assistant
   // answers, which is the whole reason the separate keys exist.
   if (keys.length === 0) {
-    const shared = (env.GEMINI_API_KEY ?? '').trim();
+    const shared = (env.GEMINI_API_KEY ?? '').trim().replace(/^["']|["']$/g, '');
     if (shared) keys.push(shared);
   }
   return keys;
