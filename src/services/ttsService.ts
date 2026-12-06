@@ -563,6 +563,12 @@ async function attemptSynthesis(
       };
     }>;
   };
+  // Read as a failed attempt, not thrown: a malformed body on a 200 is this
+  // model's problem, and the caller still has models and keys to try.
+  if (!payload) {
+    return { ok: false, status: response.status, detail: 'unreadable response body' };
+  }
+
   const parts = payload.candidates?.[0]?.content?.parts ?? [];
   for (const part of parts) {
     const inline = part.inlineData ?? part.inline_data;
