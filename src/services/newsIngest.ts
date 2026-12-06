@@ -1,6 +1,7 @@
 import { Prisma } from '../generated/prisma/client';
 import prisma from '../config/db';
 import { env } from '../config/env';
+import { assertPublicHttpUrl } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { singleFlight } from '../lib/singleFlight';
 import {
@@ -204,6 +205,11 @@ export async function runNewsIngest(now: Date = new Date()): Promise<NewsIngestR
     const createdBefore = result.created;
     let xml = '';
     try {
+      // The URL was checked when an admin saved it, but this is the request the
+      // server actually makes: a row edited in the database, or a name that now
+      // resolves somewhere private, would otherwise reach the internal network.
+      await assertPublicHttpUrl(feed);
+
       // The deadline covers the body read as well as the request: a feed that
       // accepts the connection and then stalls would otherwise hold this loop —
       // and the admin request, and the scheduler's next run — indefinitely.
@@ -237,18 +243,30 @@ export async function runNewsIngest(now: Date = new Date()): Promise<NewsIngestR
     })();
 
     for (const item of parseRss(xml)) {
+      // Only the decoding and classification are guarded. The decode runs twice
+      // — once in the parser, once here for the gate — and a malformed entity
+      // throws on the second pass. A database failure must not be mistaken for
+      // an unreadable item, so everything after this block stays outside it.
+      let titleText: string;
+      let summaryText: string;
+      let gate: ReturnType<typeof classifyAgriculture>;
       try {
         // Classify what will actually be shown, not the feed's markup: an
         // attribute value or a tag name can satisfy a term that the rendered text
         // does not contain.
-        const titleText = plainText(item.title);
+        titleText = plainText(item.title);
         // `parseRss` falls back to the headline when a feed carries no
         // description, so the card has something to show. That fallback must not
         // reach the gate, or two weak words in a headline count twice and a
         // headline-only item is queued as if its body agreed with it.
-        const summaryText = item.summary === item.title ? '' : plainText(item.summary);
+        summaryText = item.summary === item.title ? '' : plainText(item.summary);
+        gate = classifyAgriculture(titleText, summaryText);
+      } catch {
+        result.skipped += 1;
+        continue;
+      }
 
-        const gate = classifyAgriculture(titleText, summaryText);
+      {
         if (gate === 'reject') {
           result.rejected += 1;
           continue;
@@ -294,13 +312,6 @@ export async function runNewsIngest(now: Date = new Date()): Promise<NewsIngestR
         result.created += 1;
         if (gate === 'auto') result.published += 1;
         else result.drafts += 1;
-      } catch {
-        // One item that cannot be decoded is dropped, not fatal: the
-        // headline is decoded again here for the gate, and a second pass
-        // over a malformed entity throws. Every other item in the feed
-        // still lands.
-        result.skipped += 1;
-        continue;
       }
     }
 
