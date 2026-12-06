@@ -275,6 +275,10 @@ export const getMatchedProducts = async (req: AuthRequest, res: Response): Promi
 
   const baseWhere = {
     stockLevel: { gt: 0 },
+    // An admin takedown is a moderation decision, not a stock problem: a hidden
+    // listing stays in the database for past orders, but recommending it sends
+    // the farmer to a page that answers 404.
+    hidden: false,
     category: { in: ['Pesticide', 'Fungicide', 'Fertilizer'] },
   };
 

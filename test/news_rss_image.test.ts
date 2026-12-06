@@ -72,4 +72,17 @@ describe('feed image extraction', () => {
     );
     expect(item.imageUrl).toBe('https://cdn.example.com/lead.jpg');
   });
+
+  it('drops an item whose text cannot be decoded, and keeps the rest', () => {
+    // `&#x110000;` is above the Unicode range, so the decoder throws. One such
+    // item used to abort the whole run and every other story with it.
+    const xml = `<rss><channel>
+      <item><title>ভাঙা &#x110000; শিরোনাম</title><link>https://x.test/1</link></item>
+      <item><title>ঠিক আছে</title><link>https://x.test/2</link></item>
+    </channel></rss>`;
+
+    const items = parseRss(xml);
+
+    expect(items.map((item) => item.link)).toEqual(['https://x.test/2']);
+  });
 });

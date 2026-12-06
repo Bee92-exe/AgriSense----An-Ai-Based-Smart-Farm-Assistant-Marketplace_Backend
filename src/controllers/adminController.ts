@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { Prisma, Role, UserStatus } from '../generated/prisma/client';
 import prisma from '../config/db';
 import { env } from '../config/env';
+import { EgressBlockedError, assertPublicHttpUrl } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { hashPassword } from '../lib/password';
 import {
@@ -568,6 +569,16 @@ function inferSourceFormat(url: string): 'rss' | 'scrape' {
   }
 }
 
+/// A URL without its query string, for anything written to the audit log.
+function redactUrl(value: string): string {
+  try {
+    const parsed = new URL(value);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return value;
+  }
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -698,6 +709,21 @@ export const saveSource = async (req: AuthRequest, res: Response): Promise<void>
     throw new AppError(400, 'validation_error', 'Only http and https sources are read');
   }
 
+  // The collector fetches this server-side, so the destination is the admin's to
+  // choose and the server's network is what reaches it. Loopback, private ranges
+  // and cloud metadata are refused here, at the point the address is entered,
+  // rather than discovered later in the logs.
+  try {
+    await assertPublicHttpUrl(url);
+  } catch (error) {
+    if (error instanceof EgressBlockedError) {
+      throw new AppError(400, 'validation_error', 'That address cannot be read from the server', [
+        { field: 'url', message: 'That address cannot be read from the server' },
+      ], 'এই ঠিকানা সার্ভার থেকে পড়া যাবে না।');
+    }
+    throw error;
+  }
+
   const format = inferSourceFormat(url);
   const id = typeof body.id === 'string' ? body.id : '';
   const existing = UUID_PATTERN.test(id)
@@ -718,7 +744,9 @@ export const saveSource = async (req: AuthRequest, res: Response): Promise<void>
     existing ? 'news.source.update' : 'news.source.create',
     'news_source',
     saved.id,
-    `${admin.name} ${existing ? 'updated' : 'added'} news source ${name} (${url})`,
+    // Query strings on a feed URL often carry an access token. The audit log is
+    // read by people who do not need it, so only the origin and path are kept.
+    `${admin.name} ${existing ? 'updated' : 'added'} news source ${name} (${redactUrl(url)})`,
   );
 
   res.status(existing ? 200 : 201).json({ success: true, source: toWireSource(saved) });
