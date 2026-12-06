@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { Prisma, Role, UserStatus } from '../generated/prisma/client';
 import prisma from '../config/db';
 import { env } from '../config/env';
+import { EgressBlockedError, assertPublicHttpUrl } from '../lib/egress';
 import { AppError } from '../lib/errors';
 import { hashPassword } from '../lib/password';
 import {
@@ -696,6 +697,21 @@ export const saveSource = async (req: AuthRequest, res: Response): Promise<void>
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new AppError(400, 'validation_error', 'Only http and https sources are read');
+  }
+
+  // The collector fetches this server-side, so the destination is the admin's to
+  // choose and the server's network is what reaches it. Loopback, private ranges
+  // and cloud metadata are refused here, at the point the address is entered,
+  // rather than discovered later in the logs.
+  try {
+    await assertPublicHttpUrl(url);
+  } catch (error) {
+    if (error instanceof EgressBlockedError) {
+      throw new AppError(400, 'validation_error', 'That address cannot be read from the server', [
+        { field: 'url', message: 'That address cannot be read from the server' },
+      ], 'এই ঠিকানা সার্ভার থেকে পড়া যাবে না।');
+    }
+    throw error;
   }
 
   const format = inferSourceFormat(url);

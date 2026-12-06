@@ -24,6 +24,13 @@ const CHECK_INTERVAL_MS = 15 * 60_000;
 export function startNewsScheduler(): void {
   if (!env.NEWS_INGEST_ENABLED || env.NODE_ENV === 'test') return;
 
+  /// When the collector last ran, whatever it found. Due-ness cannot be judged
+  /// from the newest story alone: a crawl that finds nothing new leaves that
+  /// timestamp untouched, and once it is older than the interval every check
+  /// reads "due" — so a quiet feed was crawled every fifteen minutes instead of
+  /// once a day.
+  let lastAttemptAt = 0;
+
   const tick = async (): Promise<void> => {
     try {
       const settings = await prisma.platformSetting.findUnique({
@@ -41,10 +48,29 @@ export function startNewsScheduler(): void {
           select: { createdAt: true },
         });
 
+        // A source's own last run is evidence too: it survives a restart and
+        // covers the case where every feed was empty.
+        const lastSourceRun = await prisma.newsSource.findFirst({
+          where: { lastRunAt: { not: null } },
+          orderBy: { lastRunAt: 'desc' },
+          select: { lastRunAt: true },
+        });
+
+        const lastEvidence = Math.max(
+          newest?.createdAt.getTime() ?? 0,
+          lastSourceRun?.lastRunAt?.getTime() ?? 0,
+          lastAttemptAt,
+        );
+
         const due = Date.now() - intervalHours * HOUR_MS;
-        const stale = !newest || newest.createdAt.getTime() < due;
-        if (stale && !startNewsIngest('scheduled')) {
-          console.log('[news] ingest already running; skipped (scheduled)');
+        const stale = lastEvidence < due;
+        if (stale) {
+          // Recorded before the run, not after: a crawl that finds nothing still
+          // counts as the attempt for this interval.
+          lastAttemptAt = Date.now();
+          if (!startNewsIngest('scheduled')) {
+            console.log('[news] ingest already running; skipped (scheduled)');
+          }
         }
       }
     } catch (error) {

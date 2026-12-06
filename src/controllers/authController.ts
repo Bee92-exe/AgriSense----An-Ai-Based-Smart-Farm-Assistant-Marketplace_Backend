@@ -51,7 +51,18 @@ export const register = async (req: Request, res: Response): Promise<void> => {
   const input = req.body as RegisterInput;
   const passwordHash = await hashPassword(input.password);
   const role = input.role.toUpperCase() as Role;
-  const status = UserStatus.PENDING;
+
+  // Vendors and experts wait for an admin because someone has to vouch for a
+  // shop or a credential. A farmer does not — and the console's switch for that
+  // was being saved and never read, so enabling it changed nothing.
+  let status: UserStatus = UserStatus.PENDING;
+  if (role === Role.FARMER) {
+    const settings = await prisma.platformSetting.findUnique({
+      where: { id: 'singleton' },
+      select: { autoApproveFarmers: true },
+    });
+    if (settings?.autoApproveFarmers) status = UserStatus.ACTIVE;
+  }
 
   let created;
   try {

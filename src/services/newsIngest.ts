@@ -237,62 +237,71 @@ export async function runNewsIngest(now: Date = new Date()): Promise<NewsIngestR
     })();
 
     for (const item of parseRss(xml)) {
-      // Classify what will actually be shown, not the feed's markup: an
-      // attribute value or a tag name can satisfy a term that the rendered text
-      // does not contain.
-      const titleText = plainText(item.title);
-      // `parseRss` falls back to the headline when a feed carries no
-      // description, so the card has something to show. That fallback must not
-      // reach the gate, or two weak words in a headline count twice and a
-      // headline-only item is queued as if its body agreed with it.
-      const summaryText = item.summary === item.title ? '' : plainText(item.summary);
+      try {
+        // Classify what will actually be shown, not the feed's markup: an
+        // attribute value or a tag name can satisfy a term that the rendered text
+        // does not contain.
+        const titleText = plainText(item.title);
+        // `parseRss` falls back to the headline when a feed carries no
+        // description, so the card has something to show. That fallback must not
+        // reach the gate, or two weak words in a headline count twice and a
+        // headline-only item is queued as if its body agreed with it.
+        const summaryText = item.summary === item.title ? '' : plainText(item.summary);
 
-      const gate = classifyAgriculture(titleText, summaryText);
-      if (gate === 'reject') {
-        result.rejected += 1;
-        continue;
-      }
+        const gate = classifyAgriculture(titleText, summaryText);
+        if (gate === 'reject') {
+          result.rejected += 1;
+          continue;
+        }
 
-      // A daily feed is only useful if the dates it shows are real. An item
-      // with no date, or one that is days old, is dropped rather than served
-      // with "now" as its timestamp.
-      const publishedAt = item.publishedAt;
-      if (
-        !publishedAt ||
-        publishedAt.getTime() < oldestAllowed ||
-        publishedAt.getTime() > newestAllowed
-      ) {
-        result.stale += 1;
-        continue;
-      }
+        // A daily feed is only useful if the dates it shows are real. An item
+        // with no date, or one that is days old, is dropped rather than served
+        // with "now" as its timestamp.
+        const publishedAt = item.publishedAt;
+        if (
+          !publishedAt ||
+          publishedAt.getTime() < oldestAllowed ||
+          publishedAt.getTime() > newestAllowed
+        ) {
+          result.stale += 1;
+          continue;
+        }
 
-      // Only a strong term in the title publishes on its own; everything else
-      // waits for a human, which is the existing contract for this table.
-      const externalId = `rss:${item.link}`.slice(0, 290);
-      const stored = await storeCandidate(
-        {
-          title: titleText,
-          // The card keeps the headline fallback when a feed carries no
-          // description; the gate above saw the real, empty summary instead.
-          summary: plainText(item.summary),
-          category: guessCategory(titleText, summaryText),
-          sourceName: host,
-          sourceUrl: item.link,
-          externalId,
-          // The feed's own picture. `null` when it carries none, which the card
-          // renders as its category icon rather than an empty frame.
-          imageUrl: item.imageUrl,
-          publishedAt,
-        },
-        gate === 'auto',
-      );
-      if (!stored) {
+        // Only a strong term in the title publishes on its own; everything else
+        // waits for a human, which is the existing contract for this table.
+        const externalId = `rss:${item.link}`.slice(0, 290);
+        const stored = await storeCandidate(
+          {
+            title: titleText,
+            // The card keeps the headline fallback when a feed carries no
+            // description; the gate above saw the real, empty summary instead.
+            summary: plainText(item.summary),
+            category: guessCategory(titleText, summaryText),
+            sourceName: host,
+            sourceUrl: item.link,
+            externalId,
+            // The feed's own picture. `null` when it carries none, which the card
+            // renders as its category icon rather than an empty frame.
+            imageUrl: item.imageUrl,
+            publishedAt,
+          },
+          gate === 'auto',
+        );
+        if (!stored) {
+          result.skipped += 1;
+          continue;
+        }
+        result.created += 1;
+        if (gate === 'auto') result.published += 1;
+        else result.drafts += 1;
+      } catch {
+        // One item that cannot be decoded is dropped, not fatal: the
+        // headline is decoded again here for the gate, and a second pass
+        // over a malformed entity throws. Every other item in the feed
+        // still lands.
         result.skipped += 1;
         continue;
       }
-      result.created += 1;
-      if (gate === 'auto') result.published += 1;
-      else result.drafts += 1;
     }
 
     // What the console shows against this source: when it last answered, how
