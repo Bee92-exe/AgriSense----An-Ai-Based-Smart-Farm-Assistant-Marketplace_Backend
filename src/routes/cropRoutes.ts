@@ -8,6 +8,7 @@ import {
   savedRecommendations,
 } from '../controllers/cropController';
 import { authenticateToken, requireActiveAccount } from '../middleware/authMiddleware';
+import { aiLimiter } from '../middleware/rateLimit';
 
 /** `/api/meta` — display strings only, no personalisation. */
 export const metaRouter: Router = Router();
@@ -19,7 +20,11 @@ metaRouter.get('/districts', getDistricts);
 /** `/api/crops` and `/api/calendar`. */
 export const cropRouter: Router = Router();
 cropRouter.use(authenticateToken, requireActiveAccount);
-cropRouter.post('/recommend', recommendCrops);
+// Only the recommendation spends Gemini capacity (embedding plus generation,
+// with a retry), so only it runs under the AI limiter — the same per-minute
+// budget as the dedicated AI routes. The read endpoints stay on the broad
+// API limiter alone.
+cropRouter.post('/recommend', aiLimiter, recommendCrops);
 cropRouter.get('/recommendations', savedRecommendations);
 
 /**

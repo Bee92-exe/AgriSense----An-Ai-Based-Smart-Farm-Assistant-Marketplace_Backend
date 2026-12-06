@@ -165,6 +165,26 @@ export const recommendCrops = async (
     }
   }
 
+  // History was saved before the allowlists above existed, so a legacy turn
+  // can carry free-form district, soil or season text. Only turns that still
+  // name a known district, soil and season may reach the prompt; the rest
+  // are dropped, exactly as an unknown value on the current request would
+  // be rejected. A legacy district key is normalised to its label, the way
+  // the current request's district is.
+  history = history.flatMap((turn) => {
+    const district = labels.includes(turn.district)
+      ? turn.district
+      : byKey.get(turn.district.toLowerCase());
+    if (
+      !district ||
+      !SOIL_TYPES.includes(turn.soilType) ||
+      !SEASONS.includes(turn.season)
+    ) {
+      return [];
+    }
+    return [{ ...turn, district }];
+  });
+
   const results = await recommendCropsForFarmer({
     district: chosenDistrict,
     soilType: chosenSoil,

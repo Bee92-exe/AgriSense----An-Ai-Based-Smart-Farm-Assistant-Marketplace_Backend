@@ -137,6 +137,34 @@ export async function retrieveCandidates(
   `;
 }
 
+/** The fixed 503 for an unseeded, half-seeded or unreadable corpus. The caller
+ * learns only that the service cannot answer; how many rows exist or which
+ * command seeds them is operator detail, and the error handler returns the
+ * message to the caller verbatim. */
+function corpusUnavailableError(): AppError {
+  return new AppError(
+    503,
+    'advice_corpus_unavailable',
+    'The crop-advice corpus is not ready',
+    undefined,
+    'সুপারিশ তৈরির তথ্যভাণ্ডার এখনো প্রস্তুত নয়। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+  );
+}
+
+/**
+ * How many seeded rows serve this pair. Checked before any Gemini call, so
+ * an unseeded pair refuses without spending provider capacity, and a missing
+ * table (an unapplied migration) surfaces as the fixed corpus-unavailable
+ * 503 instead of a generic 500.
+ */
+async function countCorpusRows(input: RecommendInput): Promise<number> {
+  const rows = await prisma.$queryRaw<Array<{ count: number | string }>>`
+    SELECT COUNT(*) AS count FROM "crop_advice_chunks"
+     WHERE soil = ${input.soilType} AND season = ${input.season}
+  `;
+  return Number(rows[0]?.count ?? 0);
+}
+
 function buildPrompt(input: RecommendInput, rows: CandidateRow[]): string {
   const candidates = rows
     .map((row, index) => {
@@ -202,6 +230,7 @@ ${candidates}
 4. উপরের তথ্যে না থাকা কোনো সংখ্যা, জাতের নাম, ওষুধ বা দাম লিখবে না।
 5. আগের জিজ্ঞাসার সাথে একই জেলা-মাটি-মৌসুম হলে আগের উত্তরের সাথে মিল রাখবে; কোনো একটি বদলালে কারণেই সেই পার্থক্য ফুটে উঠবে।
 6. শুধু JSON ফেরত দেবে, অন্য কোনো লেখা নয়।
+7. বপন বা কর্তনের তারিখ লিখলে শুধু এই মৌসুমের অংশটুকু ব্যবহার করবে — একটি ফসলের তথ্যে অন্য মৌসুমের তারিখ থাকলেও তা উল্লেখ করবে না।
 
 {
   "picks": [
@@ -260,6 +289,29 @@ export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[
   // a provider's response body there would leak it — Gemini echoes request
   // details back, including the tail of the API key's project.
   let embedding: number[];
+  // The corpus check comes first: an unseeded pair must refuse before the
+  // embedding request spends Gemini capacity, and a missing table must
+  // surface as the corpus 503, not a 500 from the retrieval query below.
+  let readyCount: number;
+  try {
+    readyCount = await countCorpusRows(input);
+  } catch (error) {
+    console.warn(
+      `[advice] corpus check failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+    );
+    throw corpusUnavailableError();
+  }
+  if (readyCount < 3) {
+    // Same rule as the two Gemini failures below: the caller learns that the
+    // service cannot answer, not how many rows the corpus holds or which
+    // command seeds it. That belongs in the log, where the operator is.
+    console.warn(
+      `[advice] corpus has ${readyCount} row(s) for ${input.season} × ${input.soilType}; ` +
+        'run npm run seed:crop-advice',
+    );
+    throw corpusUnavailableError();
+  }
+
   try {
     embedding = await getEmbedding(adviceQueryText(input));
   } catch (error) {
@@ -274,7 +326,19 @@ export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[
       UNAVAILABLE_BN,
     );
   }
-  const rows = await retrieveCandidates(input, embedding);
+
+  // A corpus the readiness check just counted can still fail to read — a
+  // table dropped mid-request, a revoked grant — and that failure is the
+  // same fixed 503, with the database error kept in the log.
+  let rows: CandidateRow[];
+  try {
+    rows = await retrieveCandidates(input, embedding);
+  } catch (error) {
+    console.warn(
+      `[advice] corpus query failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+    );
+    throw corpusUnavailableError();
+  }
 
   if (rows.length < 3) {
     // Same rule as the two Gemini failures below: the caller learns that the
@@ -284,13 +348,7 @@ export async function recommendCrops(input: RecommendInput): Promise<AdvicePick[
       `[advice] corpus has ${rows.length} row(s) for ${input.season} × ${input.soilType}; ` +
         'run npm run seed:crop-advice',
     );
-    throw new AppError(
-      503,
-      'advice_corpus_unavailable',
-      'The crop-advice corpus is not ready',
-      undefined,
-      'সুপারিশ তৈরির তথ্যভাণ্ডার এখনো প্রস্তুত নয়। কিছুক্ষণ পর আবার চেষ্টা করুন।',
-    );
+    throw corpusUnavailableError();
   }
 
   const byKey = new Map(rows.map((row) => [row.crop_key, row]));

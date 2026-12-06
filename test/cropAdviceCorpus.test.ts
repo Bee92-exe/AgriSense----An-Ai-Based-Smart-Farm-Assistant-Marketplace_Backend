@@ -1,7 +1,11 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
   ADVICE_SEASONS,
   ADVICE_SOILS,
+  cropAdviceEmbeddingText,
   expandCropAdviceChunks,
   loadCropAdviceDataset,
 } from '../src/services/rag/cropAdviceCorpus';
@@ -52,6 +56,37 @@ describe('crop advice dataset', () => {
   it('has no duplicate crop keys', () => {
     const keys = dataset.crops.map((crop) => crop.crop_key);
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('rejects a record with no crop key, before any seeding', () => {
+    const broken = JSON.parse(JSON.stringify(dataset)) as typeof dataset;
+    delete (broken.crops[0] as Partial<(typeof dataset.crops)[number]>).crop_key;
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'advice-')), 'dataset.json');
+    fs.writeFileSync(file, JSON.stringify(broken));
+    expect(() => loadCropAdviceDataset(file)).toThrow(/crop_key/);
+  });
+
+  it('keeps the embedded text stable when only the sowing date changes', () => {
+    // The seeder reuses a vector when the embedded text is unchanged, so a
+    // sowing-only edit must not change it — but a description edit must.
+    const crop = dataset.crops[0];
+    const sowingOnly = JSON.parse(JSON.stringify(dataset)) as typeof dataset;
+    sowingOnly.crops[0].sowing_bn = 'বদলে যাওয়া বপনের সময়';
+    const sowingChunks = expandCropAdviceChunks(sowingOnly);
+    const descriptionOnly = JSON.parse(JSON.stringify(dataset)) as typeof dataset;
+    descriptionOnly.crops[0].description_bn = 'বদলে যাওয়া বিবরণ, যা এমবেডিং বদলে দেওয়া উচিত।';
+    const descriptionChunks = expandCropAdviceChunks(descriptionOnly);
+
+    for (const chunk of chunks.filter((c) => c.cropKey === crop.crop_key)) {
+      const sowing = sowingChunks.find((c) => c.chunkId === chunk.chunkId)!;
+      expect(sowing.embeddingText).toBe(chunk.embeddingText);
+      expect(sowing.content).not.toBe(chunk.content);
+      const described = descriptionChunks.find((c) => c.chunkId === chunk.chunkId)!;
+      expect(described.embeddingText).not.toBe(chunk.embeddingText);
+    }
+    expect(cropAdviceEmbeddingText(crop, crop.soils[0], crop.seasons[0])).toBe(
+      chunks.find((c) => c.cropKey === crop.crop_key)!.embeddingText,
+    );
   });
 
   it('explains every soil it accepts', () => {

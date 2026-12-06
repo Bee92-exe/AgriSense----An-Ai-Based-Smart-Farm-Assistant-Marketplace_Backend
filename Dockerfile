@@ -29,6 +29,10 @@ COPY src ./src
 # first seeder and the advice endpoint answers 503 on a fresh deployment.
 COPY agrisense_ai/data/agrisense_knowledge_chunks.jsonl ./agrisense_ai/data/
 COPY agrisense_ai/data/crop_advice_dataset.json ./agrisense_ai/data/
+# The disease seeder calls loadCorpus(), which reads the structured
+# knowledge base — without it here, `db:setup` dies in seed:knowledge
+# and seed:crop-advice never runs. The runtime stage carries its own copy.
+COPY agrisense_ai/data/agrisense_knowledge_base.json ./agrisense_ai/data/
 
 # After the source copy, not before: Prisma 7 generates into src/generated, so a
 # developer's stale local output would otherwise land on top of the fresh one.

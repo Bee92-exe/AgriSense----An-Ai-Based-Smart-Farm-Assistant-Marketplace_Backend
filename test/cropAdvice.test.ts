@@ -251,7 +251,13 @@ describe('readPicks', () => {
 
 describe('generation', () => {
   it('takes the name, photo and description from the corpus, not the model', async () => {
-    const allowed = [...corpusKeysFor('দোআঁশ', 'রবি')].slice(0, 3);
+    // The reply is built from the rows retrieval actually returned, not
+    // from the first keys in dataset order: on a pre-seeded database a
+    // preserved vector can rank a dataset-order key outside the candidate
+    // limit, and readPicks would drop it and fail both generation attempts.
+    const retrieved = await retrieveCandidates(baseInput, gemini.embedding);
+    const allowed = retrieved.slice(0, 3).map((row) => row.crop_key);
+    expect(allowed).toHaveLength(3);
     gemini.reply = async () => threePicks(allowed);
 
     const results = await recommendCrops(baseInput);
@@ -272,6 +278,10 @@ describe('generation', () => {
       expect(pick.reason_bn).toContain('কারণ');
       expect(pick.rank).toBe(results.indexOf(pick) + 1);
     }
+
+    // A crop's stored dates name every season it grows in, so the prompt
+    // must tell the model to use only this season's part of them.
+    expect(gemini.prompt).toContain('শুধু এই মৌসুমের অংশটুকু');
   });
 
   it('asks again when the first answer invents a crop, then fails loudly', async () => {
@@ -331,7 +341,12 @@ describe('generation', () => {
 
 describe('POST /api/crops/recommend', () => {
   it('answers with three crops the card can render, and saves the answer', async () => {
-    const allowed = [...corpusKeysFor('দোআঁশ', 'রবি')].slice(0, 3);
+    // Same rule as the generation test: the reply names retrieved rows, so
+    // a pre-seeded database cannot push a fixture key out of the candidate
+    // set and fail the request.
+    const retrieved = await retrieveCandidates(baseInput, gemini.embedding);
+    const allowed = retrieved.slice(0, 3).map((row) => row.crop_key);
+    expect(allowed).toHaveLength(3);
     gemini.reply = async () => threePicks(allowed);
 
     const res = await request(app)
@@ -350,7 +365,9 @@ describe('POST /api/crops/recommend', () => {
       expect(result.description_bn.length).toBeGreaterThan(20);
       expect(result.image_url).toMatch(/^https:\/\//);
       expect(result.reason_bn.length).toBeGreaterThan(20);
-      expect(result.score).toBeGreaterThan(0);
+      // A preserved vector can round to a similarity of zero; the card is
+      // still valid, so the score only has to be a finite number.
+      expect(Number.isFinite(result.score)).toBe(true);
       // Installed clients still read `crop`; corpus-only crops must not claim
       // a calendar they do not have.
       if (['rice', 'potato', 'tomato'].includes(result.crop_key)) {

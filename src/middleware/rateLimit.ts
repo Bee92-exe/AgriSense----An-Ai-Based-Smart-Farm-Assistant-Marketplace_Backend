@@ -60,7 +60,9 @@ export const apiLimiter = rateLimit({
   // allowance that catalogue and sign-in requests depend on.
   // Case-insensitive on purpose: Express matches routes case-insensitively, so
   // /api/AI/ask still reaches aiRoutes and has to be recognised here too.
-  skip: (req) => /^\/(auth|ai|voice)(\/|$)/i.test(req.path),
+  // The crop recommendation is an AI route in the same sense: it spends Gemini
+  // capacity under aiLimiter, so it is skipped here as well.
+  skip: (req) => /^\/(auth|ai|voice|crops\/recommend)(\/|$)/i.test(req.path),
   message: {
     success: false,
     code: 'rate_limited',

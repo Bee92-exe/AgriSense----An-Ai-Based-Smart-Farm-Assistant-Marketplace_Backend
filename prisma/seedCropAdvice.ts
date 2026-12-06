@@ -3,8 +3,11 @@ import path from 'path';
 import prisma from '../src/config/db';
 import { getEmbedding } from '../src/services/ragService';
 import {
+  cropAdviceEmbeddingText,
   expandCropAdviceChunks,
   loadCropAdviceDataset,
+  type AdviceSeason,
+  type AdviceSoil,
 } from '../src/services/rag/cropAdviceCorpus';
 
 /**
@@ -25,7 +28,18 @@ import {
 
 interface ExistingChunk {
   chunk_id: string;
-  content: string;
+  name_bn: string;
+  name_en: string;
+  description_bn: string;
+  soil: string;
+  season: string;
+  metadata: unknown;
+}
+
+function metaString(metadata: unknown, key: string): string {
+  if (!metadata || typeof metadata !== 'object') return '';
+  const value = (metadata as Record<string, unknown>)[key];
+  return typeof value === 'string' ? value : '';
 }
 
 async function main(): Promise<void> {
@@ -45,19 +59,41 @@ async function main(): Promise<void> {
   );
 
   const existing = await prisma.$queryRaw<ExistingChunk[]>`
-    SELECT chunk_id, content FROM "crop_advice_chunks"
+    SELECT chunk_id, name_bn, name_en, description_bn, soil, season, metadata
+      FROM "crop_advice_chunks"
   `;
-  const existingByChunk = new Map(existing.map((row) => [row.chunk_id, row.content]));
+  // Reuse is decided by the embedded text, not the display content: a
+  // sowing-only change rewrites the card but leaves the vector alone, while
+  // a description or risk change re-embeds. The embedded text is rebuilt
+  // from the stored fields with the same function that built it, so the
+  // comparison cannot drift from the expansion.
+  const existingEmbedding = new Map(
+    existing.map((row: ExistingChunk) => [
+      row.chunk_id,
+      cropAdviceEmbeddingText(
+        {
+          name_bn: row.name_bn,
+          name_en: row.name_en,
+          description_bn: row.description_bn,
+          risks_bn: metaString(row.metadata, 'risks_bn'),
+          districts_bn: metaString(row.metadata, 'districts_bn'),
+        },
+        row.soil as AdviceSoil,
+        row.season as AdviceSeason,
+      ),
+    ]),
+  );
 
   let embedded = 0;
   let updated = 0;
 
   for (const chunk of chunks) {
     // The vector is keyed on the embedded text, but the card is not: a changed
-    // photo, credit or risk line leaves `content` alone. Skipping the whole
-    // upsert in that case would keep serving the old picture, so the row is
-    // always written and only the vector is reused.
-    const reuseEmbedding = !force && existingByChunk.get(chunk.chunkId) === chunk.content;
+    // photo, credit or sowing line leaves the embedded text alone. Skipping
+    // the whole upsert in that case would keep serving the old picture, so
+    // the row is always written and only the vector is reused.
+    const reuseEmbedding =
+      !force && existingEmbedding.get(chunk.chunkId) === chunk.embeddingText;
 
     let vector: string | null = null;
     if (!reuseEmbedding) {

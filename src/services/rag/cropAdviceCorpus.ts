@@ -118,6 +118,12 @@ export function loadCropAdviceDataset(filePath: string = DATASET_PATH): CropAdvi
 
   for (const crop of raw.crops) {
     const key = crop.crop_key ?? '(no key)';
+    // The key is the join between the dataset, the chunk ids and the
+    // database's required column. A record without one passes every other
+    // check here, then fails mid-seed after earlier crops were written.
+    if (typeof crop.crop_key !== 'string' || !crop.crop_key.trim()) {
+      problems.push(`${key}: crop_key is missing or empty`);
+    }
     for (const field of TEXT_FIELDS) {
       const value = crop[field];
       if (typeof value !== 'string' || !value.trim()) {
@@ -171,6 +177,27 @@ export function loadCropAdviceDataset(filePath: string = DATASET_PATH): CropAdvi
   return raw;
 }
 
+/** The text that gets embedded, shared with the seeder so its reuse check
+ * compares exactly what was embedded. The soil note is deliberately absent
+ * (see the note in [expandCropAdviceChunks]): that sentence is identical
+ * for every crop in a pair, so including it would pull all the vectors
+ * toward each other and flatten the ranking to noise. */
+export function cropAdviceEmbeddingText(
+  crop: Pick<
+    CropAdviceCrop,
+    'name_bn' | 'name_en' | 'description_bn' | 'risks_bn' | 'districts_bn'
+  >,
+  soil: AdviceSoil,
+  season: AdviceSeason,
+): string {
+  return [
+    `${crop.name_bn} | ${crop.name_en} | ${season} মৌসুম | ${soil} মাটি`,
+    crop.description_bn,
+    `ঝুঁকি: ${crop.risks_bn}`,
+    `এলাকা: ${crop.districts_bn}`,
+  ].join(' | ');
+}
+
 /** One chunk per (crop, soil, season) — the exact pair the pipeline filters on. */
 export function expandCropAdviceChunks(dataset: CropAdviceDataset): CropAdviceChunkText[] {
   const chunks: CropAdviceChunkText[] = [];
@@ -196,12 +223,7 @@ export function expandCropAdviceChunks(dataset: CropAdviceDataset): CropAdviceCh
         // The embedding leaves the soil note out on purpose: that sentence is
         // identical for every crop in the pair, so including it would pull all
         // the vectors toward each other and flatten the ranking to noise.
-        const embeddingText = [
-          `${crop.name_bn} | ${crop.name_en} | ${season} মৌসুম | ${soil} মাটি`,
-          crop.description_bn,
-          `ঝুঁকি: ${crop.risks_bn}`,
-          `এলাকা: ${crop.districts_bn}`,
-        ].join(' | ');
+        const embeddingText = cropAdviceEmbeddingText(crop, soil, season);
 
         chunks.push({
           chunkId: `advice:${crop.crop_key}:${SOIL_CODES[soil]}:${SEASON_CODES[season]}`,
