@@ -15,7 +15,8 @@
     "start": "ts-node src/index.ts",
     "seed": "ts-node prisma/seed.ts",
     "seed:knowledge": "ts-node prisma/seedKnowledge.ts",
-    "seed:crop-advice": "ts-node prisma/seedCropAdvice.ts"
+    "seed:crop-advice": "ts-node prisma/seedCropAdvice.ts",
+    "db:setup": "prisma migrate deploy && npm run seed:knowledge && npm run seed:crop-advice"
   },
   "keywords": [],
   "author": "",
