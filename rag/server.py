@@ -86,8 +86,10 @@ async def query(req: QueryRequest) -> dict[str, Any]:
         logger.warning("RAG query timed out: %s", exc)
         raise HTTPException(status_code=504, detail="RAG query timed out") from exc
     except Exception as exc:
+        # The traceback is in the server log. The proxy forwards `detail` to
+        # API clients, so provider and storage diagnostics must not go in it.
         logger.exception("RAG query failed")
-        raise HTTPException(status_code=500, detail=f"RAG query failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail="RAG query failed") from exc
 
 
 if __name__ == "__main__":

@@ -44,6 +44,31 @@ async function readErrorDetail(response: Response): Promise<string> {
   return `RAG service returned HTTP ${response.status}`;
 }
 
+/// The timeout signal also covers reading the body. A service that sends 200
+/// headers and then stalls rejects in json(), outside the fetch try/catch, so
+/// that rejection has to be mapped here too.
+async function readSuccessBody<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new AppError(504, 'rag_timeout', 'RAG response timed out');
+    }
+    throw new AppError(502, 'rag_error', 'RAG service returned an unreadable response');
+  }
+}
+
+function unavailableHealth(): RagHealthResult {
+  return {
+    status: 'unavailable',
+    index_loaded: false,
+    document_count: 0,
+    chunk_count: 0,
+    entity_count: 0,
+    relation_count: 0,
+  };
+}
+
 export async function queryRagService(input: RagQueryInput): Promise<RagQueryResult> {
   let response: Response;
   try {
@@ -74,7 +99,7 @@ export async function queryRagService(input: RagQueryInput): Promise<RagQueryRes
     throw new AppError(502, 'rag_error', detail);
   }
 
-  return (await response.json()) as RagQueryResult;
+  return readSuccessBody<RagQueryResult>(response);
 }
 
 export async function getRagHealth(): Promise<RagHealthResult> {
@@ -85,14 +110,7 @@ export async function getRagHealth(): Promise<RagHealthResult> {
       signal: AbortSignal.timeout(5_000),
     });
   } catch {
-    return {
-      status: 'unavailable',
-      index_loaded: false,
-      document_count: 0,
-      chunk_count: 0,
-      entity_count: 0,
-      relation_count: 0,
-    };
+    return unavailableHealth();
   }
 
   if (!response.ok) {
@@ -106,5 +124,10 @@ export async function getRagHealth(): Promise<RagHealthResult> {
     };
   }
 
-  return (await response.json()) as RagHealthResult;
+  // A body-read timeout must not be reported as a healthy index either.
+  try {
+    return await readSuccessBody<RagHealthResult>(response);
+  } catch {
+    return unavailableHealth();
+  }
 }

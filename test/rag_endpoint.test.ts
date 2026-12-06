@@ -3,6 +3,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import app from '../src/app';
 import { env } from '../src/config/env';
 
+/// The request deadline covers reading the body too: a service can send 200
+/// headers and then stall. Keep these two failures distinct — a timeout is a
+/// 504, an unreadable body is a 502, neither is a successful answer.
+function responseWithBodyFailure(kind: 'timeout' | 'invalid'): Response {
+  const response = new Response('', {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  Object.defineProperty(response, 'json', {
+    value: () =>
+      Promise.reject(
+        kind === 'timeout'
+          ? Object.assign(new Error('body timed out'), { name: 'TimeoutError' })
+          : new SyntaxError('unexpected end of JSON input'),
+      ),
+  });
+  return response;
+}
+
 describe('RAG API endpoints (/api/rag)', () => {
   const originalFetch = globalThis.fetch;
   const originalRagApiKey = env.RAG_API_KEY;
@@ -100,5 +119,47 @@ describe('RAG API endpoints (/api/rag)', () => {
     expect(res.body.grounded).toBe(true);
     expect(Array.isArray(res.body.sources)).toBe(true);
     expect(res.body.sources[0].source).toBe('agriculture_kb');
+  });
+
+  it('maps a stalled response body to rag_timeout, not a generic failure', async () => {
+    env.RAG_API_KEY = 'test-chatbot-rag-key-12345';
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(responseWithBodyFailure('timeout')) as typeof fetch;
+
+    const res = await request(app)
+      .post('/api/rag/query')
+      .set('x-rag-api-key', 'test-chatbot-rag-key-12345')
+      .send({ question: 'ধানের রোগ কী?' });
+
+    expect(res.status).toBe(504);
+    expect(res.body.code).toBe('rag_timeout');
+  });
+
+  it('maps an unreadable response body to a documented 502', async () => {
+    env.RAG_API_KEY = 'test-chatbot-rag-key-12345';
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(responseWithBodyFailure('invalid')) as typeof fetch;
+
+    const res = await request(app)
+      .post('/api/rag/query')
+      .set('x-rag-api-key', 'test-chatbot-rag-key-12345')
+      .send({ question: 'ধানের রোগ কী?' });
+
+    expect(res.status).toBe(502);
+    expect(res.body.code).toBe('rag_error');
+  });
+
+  it('reports health as unavailable when its body read stalls', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(responseWithBodyFailure('timeout')) as typeof fetch;
+
+    const res = await request(app).get('/api/rag/health');
+
+    expect(res.status).toBe(503);
+    expect(res.body.status).toBe('unavailable');
+    expect(res.body.index_loaded).toBe(false);
   });
 });

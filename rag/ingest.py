@@ -13,7 +13,7 @@ from typing import Any
 
 from .config import RagSettings, load_settings
 from .service import RagService
-from .text_utils import normalize_bangla_nfc
+from .text_utils import normalize_bangla_nfc, record_fingerprint
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,7 +54,15 @@ def load_agriculture_documents(path: Path) -> list[dict[str, str]]:
             sources = meta.get("sources") or []
             ref_str = "; ".join(normalize_bangla_nfc(str(s)) for s in sources if s)
 
-            content_hash = _sha256(text)
+            content_hash = record_fingerprint(
+                chunk_id=chunk_id,
+                crop_en=crop_en,
+                crop_bn=crop_bn,
+                disease_en=disease_en,
+                disease_bn=disease_bn,
+                reference=ref_str,
+                text=text,
+            )
             if content_hash in seen_hashes:
                 continue
             seen_hashes.add(content_hash)
@@ -165,6 +173,26 @@ def load_language_documents(
     return docs
 
 
+async def _replace_indexed_document(service: RagService, doc_id: str) -> None:
+    """Drop an old index entry before re-inserting the same ID with new text.
+
+    RAG-Anything's content-list insert treats a known document as a duplicate,
+    so a changed crop batch would otherwise keep its old chunks in retrieval
+    while the manifest claimed the new text was indexed. A fresh ID is not an
+    option either: the old chunks would still be searchable.
+    """
+    assert service._rag is not None
+    lightrag = getattr(service._rag, "lightrag", None)
+    if lightrag is None:
+        raise RuntimeError("RAG-Anything has no LightRAG instance to replace a document")
+    result = await lightrag.adelete_by_doc_id(doc_id)
+    status = getattr(result, "status", "")
+    if status not in ("success", "not_found"):
+        message = getattr(result, "message", "")
+        raise RuntimeError(f"deleting {doc_id} failed ({status}): {message}")
+    logger.debug("Cleared previous index entry for %s (%s)", doc_id, status)
+
+
 async def run_ingest(
     settings: RagSettings | None = None,
     force: bool = False,
@@ -201,6 +229,11 @@ async def run_ingest(
             continue
 
         try:
+            # Runs both normally (changed hash) and under --force: in either
+            # case the ID already exists in the index. Only the manifest is
+            # written after the replacement succeeds, so a failure here cannot
+            # make the next run skip a document with stale content.
+            await _replace_indexed_document(service, doc_id)
             await service._rag.insert_content_list(
                 content_list=[{"type": "text", "text": doc["text"], "page_idx": 0}],
                 file_path=doc["file_path"],

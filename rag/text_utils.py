@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 
@@ -201,3 +202,22 @@ def augment_bangla_region_terms(text: str) -> str:
     if not matched:
         return text
     return f"{text} ({' '.join(dict.fromkeys(matched))})"
+
+
+# A record's identity in the agriculture KB is not its text alone. Two crops can
+# share a treatment sentence; dropping the second one silently removes it from
+# the retrieval graph. Keep the attribution fields in the fingerprint too, so a
+# reference change re-indexes the record rather than leaving a stale citation.
+def record_fingerprint(
+    *,
+    chunk_id: str,
+    crop_en: str,
+    crop_bn: str,
+    disease_en: str,
+    disease_bn: str,
+    reference: str,
+    text: str,
+) -> str:
+    """Hash a KB record's text together with the metadata that identifies it."""
+    fields = (chunk_id, crop_en, crop_bn, disease_en, disease_bn, reference, text)
+    return hashlib.sha256("\x1f".join(fields).encode("utf-8")).hexdigest()

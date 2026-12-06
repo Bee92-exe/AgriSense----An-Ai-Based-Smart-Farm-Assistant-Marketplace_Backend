@@ -36,6 +36,18 @@ _NOT_FOUND_MESSAGES: dict[str, str] = {
 
 _SOURCE_TAG_RE = re.compile(r"\[Source:\s*([^|\]]+)\s*\|\s*File:\s*([^|\]]+)", re.IGNORECASE)
 
+# google-genai 1.75.0 measures HttpOptions.timeout in MILLISECONDS, not seconds.
+# asyncio.wait_for releases the query but not the worker thread running a
+# stalled generate_content; this deadline eventually frees that thread too.
+_GEMINI_REQUEST_TIMEOUT_MS = 30_000
+
+
+def _new_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=_GEMINI_REQUEST_TIMEOUT_MS),
+    )
+
 
 class RagService:
     """Manages a single initialized RAGAnything instance and embedding model."""
@@ -85,7 +97,7 @@ class RagService:
                 )
 
             if self.settings.gemini_api_key and self._genai_client is None:
-                self._genai_client = genai.Client(api_key=self.settings.gemini_api_key)
+                self._genai_client = _new_gemini_client(self.settings.gemini_api_key)
 
             embed_model = self._embed_model
             assert embed_model is not None
@@ -154,7 +166,7 @@ class RagService:
         if self._genai_client is None:
             if not self.settings.gemini_api_key:
                 raise RuntimeError("GEMINI_API_KEY is not configured")
-            self._genai_client = genai.Client(api_key=self.settings.gemini_api_key)
+            self._genai_client = _new_gemini_client(self.settings.gemini_api_key)
 
         parts: list[str] = []
         if history_messages:
