@@ -671,16 +671,24 @@ export async function synthesizeSpeech(
 
   const language = languageCode.startsWith('en') ? 'en-US' : 'bn-BD';
 
-  // The configured voice first, before `pickVoice`. That lookup needs a key and a
-  // network call, so after a restart with no connection it threw before the cache
-  // was ever consulted — a clip already on disk could not be replayed.
-  const preset = { name: FALLBACK_VOICES[voiceGender], gender: voiceGender };
-  const presetHit = readCache(ttsHash(language, preset.name, clean, preset.gender), language);
-  if (presetHit) return presetHit;
-
   // The voice is part of the key, so the cache cannot answer a male request
   // with the female clip that happened to be synthesised first.
-  const voice = await pickVoice(voiceGender);
+  let voice: VoiceChoice;
+  try {
+    voice = await pickVoice(voiceGender);
+  } catch (error) {
+    // The lookup needs a key and a network call, so after a restart with no
+    // connection it throws. A clip already on disk, synthesised with the
+    // configured voice while the lookup was unavailable, can still be replayed.
+    //
+    // Only on failure: consulting this first would hand a farmer the fallback
+    // voice for text that had been read aloud in the voice they selected.
+    const preset = { name: FALLBACK_VOICES[voiceGender], gender: voiceGender };
+    const offlineHit = readCache(ttsHash(language, preset.name, clean, preset.gender), language);
+    if (offlineHit) return offlineHit;
+    throw error;
+  }
+
   const hash = ttsHash(language, voice.name, clean, voice.gender);
 
   const hit = readCache(hash, language);
