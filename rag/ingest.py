@@ -22,6 +22,15 @@ logging.basicConfig(
 logger = logging.getLogger("agrisense.rag.ingest")
 
 
+#: Marks a document whose index entry is being, or has been, destroyed.
+#:
+#: It replaces the completion hash rather than removing the key. The hash must
+#: never match a document again (so the document is retried), but the ID must
+#: stay in the manifest, because it is the only inventory of what is indexed:
+#: a regrouped dataset cannot otherwise discover an orphaned batch to retire.
+_PENDING = ""
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -238,12 +247,20 @@ async def run_ingest(
     # any more, which means the loop below never reaches it: it would stay in
     # the index, answering queries with advice no dataset still contains.
     for doc_id in sorted(set(manifest) - current_ids):
+        # Persisted before the delete, per document. If the process stops part
+        # way through the list, everything already retired stays marked on disk
+        # — a hash left behind would match a restored dataset and skip a
+        # document whose index entry is gone.
+        manifest[doc_id] = _PENDING
+        _write_manifest()
         try:
             await _replace_indexed_document(service, doc_id)
             manifest.pop(doc_id, None)
             retired += 1
             logger.info("Removed retired document %s", doc_id)
         except Exception as exc:
+            # The marker stays, so the next run retries the retirement instead
+            # of losing track of an entry that is still searchable.
             failed += 1
             logger.error("Failed to remove retired document %s: %s", doc_id, exc)
 
@@ -256,14 +273,17 @@ async def run_ingest(
     pending_ids = [doc["doc_id"] for doc in all_docs if doc["doc_id"] not in skip_ids]
     skipped = len(all_docs) - len(pending_ids)
 
-    # Forget these before deleting their index entries, and persist that now.
-    # The delete is destructive and the insert after it can fail; if the
-    # manifest still claimed the old text was indexed, restoring the previous
-    # dataset would match that hash and skip the document — leaving it indexed
-    # nowhere and searchable never.
+    # Invalidate before deleting, and persist it now. The delete is destructive
+    # and the insert after it can fail; a manifest still claiming the old text
+    # was indexed would let a restored dataset match that hash and skip the
+    # document — indexed nowhere, searchable never.
+    #
+    # The ID stays, marked `_PENDING`, rather than being removed: it is the only
+    # record of what the index holds, and dropping it would leave an orphan that
+    # a regrouped dataset can never name again.
     if pending_ids:
         for doc_id in pending_ids:
-            manifest.pop(doc_id, None)
+            manifest[doc_id] = _PENDING
         _write_manifest()
 
     for idx, doc in enumerate(all_docs, start=1):

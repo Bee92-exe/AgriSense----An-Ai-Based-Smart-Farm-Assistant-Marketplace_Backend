@@ -184,10 +184,14 @@ def test_changed_document_is_deleted_before_reinsertion() -> None:
             failed = await ingest.run_ingest(settings=cfg)
             assert failed["failed"] == 1
             manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
-            assert "agri_batch_rice" not in manifest, (
-                "a failed replacement must not leave a hash claiming the document is indexed"
-            )
+            # The hash must no longer claim the document is indexed...
             assert manifest.get("agri_batch_rice") != good_hash
+            assert manifest.get("agri_batch_rice") == "", manifest
+            # ...but the ID must survive: it is the only record that an index
+            # entry exists, and a regrouped dataset could not otherwise retire it.
+            assert "agri_batch_rice" in manifest, (
+                "dropping the ID loses the retirement inventory"
+            )
 
             # And the next run must actually try again rather than skip it.
             fail_insert = False
@@ -304,9 +308,107 @@ def test_retired_batch_is_removed_when_grouping_shrinks() -> None:
             ingest.RagService = original_service
 
 
+def test_failed_retirement_stays_retryable() -> None:
+    """A retirement that fails must keep its ID and its marker.
+
+    If the marker were dropped, the entry would still be searchable and the
+    manifest would no longer know it exists — so nothing could ever retire it.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        events: list[tuple[str, str]] = []
+        fail_delete = False
+
+        class FakeLightRAG:
+            async def adelete_by_doc_id(self, doc_id: str) -> types.SimpleNamespace:
+                if fail_delete and doc_id == "agri_batch_rice_wheat":
+                    raise RuntimeError("delete failed")
+                events.append(("delete", doc_id))
+                return types.SimpleNamespace(status="success", message="")
+
+        class FakeRAG:
+            lightrag = FakeLightRAG()
+
+            async def insert_content_list(self, **kwargs: object) -> None:
+                events.append(("insert", str(kwargs["doc_id"])))
+
+        class FakeService:
+            _rag = FakeRAG()
+
+            async def initialize(self, require_llm: bool = True) -> None:
+                pass
+
+            def get_status(self) -> dict[str, str]:
+                return {}
+
+        original_service = ingest.RagService
+        ingest.RagService = lambda settings: FakeService()
+
+        def write_chunks(crops: list[tuple[str, str]]) -> types.SimpleNamespace:
+            (root / "chunks.jsonl").write_text(
+                "\n".join(
+                    json.dumps(
+                        {
+                            "chunk_id": f"CH-{index}",
+                            "crop_en": crop_en,
+                            "crop_bn": crop_bn,
+                            "text": f"Advice for {crop_en}.",
+                            "metadata": {"sources": [f"source-{index}"]},
+                        },
+                        ensure_ascii=False,
+                    )
+                    for index, (crop_en, crop_bn) in enumerate(crops)
+                ),
+                encoding="utf-8",
+            )
+            (root / "lexicon.json").write_text('{"regions": {}}', encoding="utf-8")
+            (root / "dialect.csv").write_text("Language,Sentence\n", encoding="utf-8")
+            return types.SimpleNamespace(
+                working_dir=root,
+                agri_chunks_path=root / "chunks.jsonl",
+                dialect_lexicon_path=root / "lexicon.json",
+                bangladial_csv_path=root / "dialect.csv",
+            )
+
+        async def scenario() -> None:
+            nonlocal fail_delete
+            cfg = write_chunks([("Rice", "ধান"), ("Wheat", "গম")])
+            await ingest.run_ingest(settings=cfg)
+            manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
+            assert "agri_batch_rice_wheat" in manifest
+
+            # The dataset drops that batch, and the delete fails.
+            events.clear()
+            fail_delete = True
+            cfg = write_chunks([("Potato", "আলু"), ("Tomato", "টমেটো")])
+            attempt = await ingest.run_ingest(settings=cfg)
+            assert attempt["retired"] == 0
+            assert attempt["failed"] == 1
+            manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
+            assert "agri_batch_rice_wheat" in manifest, (
+                "a failed retirement must keep the ID so it can be retried"
+            )
+            assert manifest["agri_batch_rice_wheat"] == "", manifest
+
+            # Next run retries and clears it.
+            events.clear()
+            fail_delete = False
+            retried = await ingest.run_ingest(settings=cfg)
+            assert retried["retired"] == 1, retried
+            assert ("delete", "agri_batch_rice_wheat") in events, events
+            manifest = json.loads((root / "ingest_manifest.json").read_text(encoding="utf-8"))
+            assert "agri_batch_rice_wheat" not in manifest, manifest
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            ingest.RagService = original_service
+
+
 if __name__ == "__main__":
     test_fingerprint_keeps_attribution()
     test_same_text_for_two_crops_keeps_both()
     test_changed_document_is_deleted_before_reinsertion()
     test_retired_batch_is_removed_when_grouping_shrinks()
-    print("rag ingest logic: 4 checks passed")
+    test_failed_retirement_stays_retryable()
+    print("rag ingest logic: 5 checks passed")
